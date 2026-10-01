@@ -328,6 +328,7 @@ python3 ${CLAUDE_PLUGIN_ROOT}/bin/validate_context.py --review-root "<REVIEW_ROO
 - files a probe found on disk that a section does not declare (an `ok` section with more than 5 % missing, or any `partial` / `unknown` one);
 - a section whose extractor failed (`extractor_failed: …`);
 - config the recipe found but could not interpret (`config_uninterpreted: …`), and list sections left in `pending_enrichment`;
+- entry points whose class recon could not resolve to a source file (`unresolved_entry`: a route or authenticator class missing from the project and from `vendor/composer`); the record lists the handlers and carries no files to route;
 - declared files that are not on disk (the recon agent already had one attempt to fix these).
 
 The gap records feed step 7: a gap file that a focused slice already carries stays there (uninterpreted config usually does — its section's `source_files` route it), and the rest become the WGAP wave, so a gap costs a follow-up pass instead of the run. `--gaps-out` rewrites the file on every call, with an empty `items` list when there are no gaps.
@@ -342,7 +343,7 @@ Read `<REVIEW_ROOT>/CONTEXT.md`, show a brief summary (section names — those t
 
 ```
 Recon complete (recon_confidence: <level>, ceiling: <level>).
-Recon gaps: <N items in recon_gaps.json, or "none"> — routed to the focused waves or the WGAP wave
+Recon gaps: <N items in recon_gaps.json, or "none"> — files routed to the focused waves or the WGAP wave; `unresolved_entry` items have no files and are only reported
 Stack: <framework name from frontmatter.stack.framework>
 Console: <frontmatter.environment.console_mode> <if environment.console_gap: "⚠️ coverage gap — " + environment.console_gap_reason>
 Found (top-level core sections):
