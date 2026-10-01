@@ -1,0 +1,7 @@
+{
+    "name": "acme/graphql-resolvers-fixture",
+    "description": "Synthetic fixture: GraphQL resolver discovery rules",
+    "require": {
+        "webonyx/graphql-php": "^15.0"
+    }
+}
