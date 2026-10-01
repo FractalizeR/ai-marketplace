@@ -4,6 +4,35 @@ All notable changes to this plugin will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.3.0] — 2026-10-01
+
+Driven by 36 local audit runs (1,789 worker records, 716 of them matched to triage verdicts) and a findings tracker: a quarter of the confirmed real findings came from outside any checklist, and most of those were files that never reached a wave.
+
+### Fixed
+
+- **`.env` and the other `source_files` of `secrets` reach the workers.** The recon agent wrote `items: []` into the scalar `secrets` section, and the planner then treated it as a list section and dropped its `source_files` — in every run. The section shape now comes from the recipe schema, the files go to W1 and W4, and validation warns about a scalar section carrying `items`.
+- **The planner no longer invents paths.** A handler given as a service id or a non-`App\` class became a non-existent `target_files` entry (`web_profiler.controller.profiler.php`, a vendor FQN without `vendor/`). Only the `App\` fallback remains, and it honours `--exclude`.
+- **The Laravel recipe no longer writes secret values into CONTEXT.md.** Its secret scan copied the matched line into `data.candidates`; it is masked to `<redacted:N>` like the Symfony scan.
+- **Checklist text corrected for current libraries:** JWT (Lcobucci 4+, lexik key material), XXE opt-ins on libxml ≥ 2.9, wkhtmltopdf ≥ 0.12.6, stock Symfony error responses; `framework.web_link` is no longer mistaken for a debug switch.
+
+### Added
+
+- **Vendor entry points, authenticators and the error controller are reviewed.** Route and authenticator classes are resolved through Composer autoload metadata (`bin/recon/composer_autoload.py`, Composer 1 and 2, optimized classmaps), so a bundle-mounted controller, a shared-package authenticator or the configured `error_controller` carries its vendor file and package and is routed to W1 (framework-core packages excepted). New `authenticators` bag and `error_handler` attack-surface kind for Symfony.
+- **GraphQL resolvers are found by content** (`graphql_resolvers` bag for Symfony and Laravel) and routed to W1, W2 and W∞; a resolver directory outside the library's conventions used to reach no wave.
+- **Sanity checks every declared file and every entry handler.** A handler whose class resolves to no source file is an `unresolved_entry` recon gap, reported in `## Coverage Gaps` without file counters.
+- **Two sink kinds:** `rate_limit_missing` (authz) and `timing_unsafe_compare` (crypto); `_meta.md` gains disambiguation rows (a secret at rest is `hardcoded_secret`; `type_juggling` is weak typing only), and the known `other:` spellings of these classes are canonicalized with the enum family.
+- **`Discovered via` on every verdict.** Required on `needs_validation` and `hardening`, exported to `findings.json` (additive, `schema_version` stays 1), and a path without the `checklists/` marker is canonicalized. `## Checklist coverage` counts confirmed, needs_validation and hardening records separately.
+- **Checklist items** for fail-open authorization defaults (empty scope, all-abstain, consensus ties), voter logic defects, IDOR variants and identity taken from the request, sibling read paths that skip masking, identifier injection through sort/filter maps, production error responses, bundle-mounted routes, active content in uploads, brute-force counter bugs, GraphQL operation-level authorization, internal-service path injection and headless renderers.
+- **`fr-audit-triage` 0.5.0 promotes a verified hardening defect to a work unit.** A hardening note with a precondition flag or key needs an explicit verifier decision (`hardening_reclass: defect` with the affected principal, or `observation` with a closed reason); a defect becomes a work unit with a verifier-set severity (at most High under a precondition key). INDEX lists every non-real decision for a Phase 6 spot-check and warns about two work units on one verified location; Phase 4.5 keeps one source unit's records together.
+
+### Changed
+
+- Throttling and timing items point at the new kinds; items that are not visible in code (server banners, retention, TLS versions, Permissions-Policy, COOP/COEP) are removed and duplicates merged.
+
+### Security
+
+- The recon agent is instructed not to copy secret values into CONTEXT.md (`secrets` now writes `data.hardcoded_secrets` without values), and validation warns when a classified secret carries a snippet.
+
 ## [5.2.0] — 2026-10-01
 
 ### Added
