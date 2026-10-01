@@ -45,8 +45,9 @@ import argparse
 import fnmatch
 import json
 import math
+import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -66,14 +67,14 @@ from typing import Any, Literal, Optional
 
 
 Concept = Literal[
-    "auth_guards",            # firewalls, voters, policies, guards
+    "auth_guards",            # firewalls, voters, authenticators, policies, guards, service providers
     "request_trust",          # trusted_proxies/hosts/headers — effective client IP/host
     "request_inputs",         # forms, FormRequests, validators
     "output_renderers",       # twig overrides, blade components, view layers
     "messaging",              # messenger transports, queue jobs, listeners
     "serialization",          # serializers, normalizers, denormalizers
     "console_entries",        # CLI commands, kernels
-    "graphql_layer",          # GraphQL schema/resolvers (lighthouse, rebing, api-platform, webonyx)
+    "graphql_layer",          # GraphQL schema/resolvers (lighthouse, rebing, api-platform, overblog, webonyx)
     "admin_surface",          # admin-bundle CRUD enumeration (EasyAdmin/Sonata/Nova) + voter coverage
     # 3.4.0 additions — see plan §1.7 + glossary.
     "route_authz_matrix",     # per-route effective_middleware + authz_evidence array
@@ -106,6 +107,7 @@ CONCEPT_RESOLVERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("symfony", "auth_guards"): (
         "recon_bags.stack.symfony.voters",
         "recon_bags.stack.symfony.firewalls",
+        "recon_bags.stack.symfony.authenticators",
     ),
     ("symfony", "request_trust"): (
         "recon_bags.stack.symfony.trusted_config",
@@ -118,9 +120,14 @@ CONCEPT_RESOLVERS: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     ("symfony", "messaging"): (
         "recon_bags.stack.symfony.messenger_transports",
+        "recon_bags.stack.symfony.doctrine_listeners",
+    ),
+    ("symfony", "serialization"): (
+        "recon_bags.stack.symfony.serializer_groups",
     ),
     ("symfony", "graphql_layer"): (
         "recon_bags.stack.symfony.graphql_layer",
+        "recon_bags.stack.symfony.graphql_resolvers",
     ),
     ("symfony", "admin_surface"): (
         "recon_bags.addon.easyadmin.crud_controllers",
@@ -133,9 +140,8 @@ CONCEPT_RESOLVERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("symfony", "sensitive_data_model"): (
         "recon_bags.stack.symfony.sensitive_columns",
     ),
-    # serialization & console_entries: Symfony recipe doesn't surface dedicated
-    # recon_bags bags for these — concepts resolve to () and the wave
-    # uses only its core paths.
+    # console_entries: the Symfony recipe surfaces no dedicated bag — the
+    # concept resolves to () and the wave uses only its core paths.
     # long_running_runtime: Symfony does not declare runtime; Octane gate is a
     # Laravel-only concept (see plan §C-agent Octane gate).
 
@@ -143,12 +149,15 @@ CONCEPT_RESOLVERS: dict[tuple[str, str], tuple[str, ...]] = {
     ("laravel", "auth_guards"): (
         "recon_bags.stack.laravel.policies",
         "recon_bags.stack.laravel.middleware_groups",
+        # Providers register the gates and guards.
+        "recon_bags.stack.laravel.service_providers",
     ),
     ("laravel", "request_inputs"): (
         "recon_bags.stack.laravel.form_requests",
     ),
     ("laravel", "graphql_layer"): (
         "recon_bags.stack.laravel.graphql_layer",
+        "recon_bags.stack.laravel.graphql_resolvers",
     ),
     ("laravel", "route_authz_matrix"): (
         "recon_bags.stack.laravel.routes_authz_matrix",
@@ -163,8 +172,19 @@ CONCEPT_RESOLVERS: dict[tuple[str, str], tuple[str, ...]] = {
     # dedicated recon_bags bag needed.
     # messaging: queue jobs surface in core `attack_surface` (kind: message_handler);
     # no dedicated bag.
-    # serialization & console_entries: same as Symfony — core sections suffice.
+    # serialization & console_entries: no dedicated bag — core sections suffice.
 }
+
+# Recipe bags no wave routes, with the reason. Every bag of every recipe
+# schema is either reachable through CONCEPT_RESOLVERS or listed here.
+UNROUTED_BAGS: dict[str, str] = {
+    "recon_bags.addon.api-platform.resources": "collector not implemented: always unknown/none",
+}
+
+# A vendor file reaches a worker only when recon labelled its entry item with
+# a composer package outside the framework core: core controllers and
+# authenticators are noise, a third-party bundle's entry point is surface.
+FRAMEWORK_CORE_PACKAGE_PREFIXES: tuple[str, ...] = ("symfony/", "laravel/framework", "illuminate/")
 
 
 def resolve_concept_paths(stack: str, concept: str) -> list[str]:
@@ -175,6 +195,7 @@ def resolve_concept_paths(stack: str, concept: str) -> list[str]:
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_info  # noqa: E402
 import validate_context as vc  # noqa: E402
+from recon.recipes import available_recipes  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +233,8 @@ WAVES: tuple[WaveSpec, ...] = (
             "authz_usage",
             "data_access",
             "auth_layer",
+            # Request-trust checks read the actual `%env(...)%` values.
+            "secrets",
         ),
         relevant_concepts=(
             "auth_guards",
@@ -226,9 +249,9 @@ WAVES: tuple[WaveSpec, ...] = (
             "sensitive_data_model",
             "long_running_runtime",
         ),
-        relevant_kinds=("http_route", "http_route_admin", "cli_command", "message_handler"),
+        relevant_kinds=("http_route", "http_route_admin", "cli_command", "message_handler", "error_handler"),
         entry_point_section_paths=("attack_surface",),
-        entry_point_kinds=("http_route", "http_route_admin", "cli_command", "message_handler"),
+        entry_point_kinds=("http_route", "http_route_admin", "cli_command", "message_handler", "error_handler"),
         default_model="opus",
         balanced_model="opus",
         trigger="always",
@@ -271,9 +294,9 @@ WAVES: tuple[WaveSpec, ...] = (
             "frontend_assets",
         ),
         relevant_concepts=("output_renderers",),
-        relevant_kinds=("http_route", "http_route_admin", "template_render"),
+        relevant_kinds=("http_route", "http_route_admin", "template_render", "error_handler"),
         entry_point_section_paths=("attack_surface",),
-        entry_point_kinds=("http_route", "http_route_admin", "template_render"),
+        entry_point_kinds=("http_route", "http_route_admin", "template_render", "error_handler"),
         default_model="sonnet",
         balanced_model="sonnet",
         trigger="has_output_or_frontend",
@@ -449,12 +472,68 @@ def _is_tests_path(path: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+SectionShape = Literal["list", "scalar"]
+
+_RECIPE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+
+
 @dataclass
 class ParsedContext:
     frontmatter: dict[str, Any]
     # For top-level sections (anchor → fenced yaml dict). recon_bags is
     # stored under its anchor; nested dot-notation paths are resolved on demand.
     sections: dict[str, dict[str, Any]]
+    # A 1-tuple once looked up, so a failed load is cached (and warned) once.
+    _bag_schema: Optional[tuple[Optional[dict]]] = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+
+    @property
+    def user_exclude(self) -> tuple[str, ...]:
+        """The user's `--exclude` entries (`frontmatter.exclude_paths_user`)."""
+        raw = self.frontmatter.get("exclude_paths_user")
+        if not isinstance(raw, list):
+            return ()
+        return tuple(x for x in raw if isinstance(x, str))
+
+    def _recipe_bag_schema(self) -> Optional[dict]:
+        if self._bag_schema is None:
+            self._bag_schema = (self._load_bag_schema(),)
+        return self._bag_schema[0]
+
+    def _load_bag_schema(self) -> Optional[dict]:
+        name = self.frontmatter.get("recipe_used")
+        if not isinstance(name, str) or not _RECIPE_NAME_RE.match(name):
+            return None
+        try:
+            schema, err = vc._load_recipe_schema(name)
+        except Exception as exc:  # a broken recipe must not abort planning
+            schema, err = None, f"{type(exc).__name__}: {exc}"
+        if schema is None and err and name in available_recipes():
+            print(
+                f"Warning: recipe schema '{name}' failed to import ({err}); "
+                "section shapes fall back to the legacy rule",
+                file=sys.stderr,
+            )
+        return schema if isinstance(schema, dict) else None
+
+    def section_shape(self, path: str) -> Optional[SectionShape]:
+        """Declared shape of a section: core sections from the validator's
+        table, `recon_bags.<kind>.<name>.<key>` from the recipe schema; None
+        when the schema does not know the path or cannot be loaded."""
+        if path in vc.CORE_SECTIONS_V2:
+            return "list" if vc.CORE_SECTIONS_V2[path][0] == vc.SECTION_TYPE_LIST else "scalar"
+        parts = path.split(".")
+        if len(parts) != 4 or parts[0] != "recon_bags":
+            return None
+        schema = self._recipe_bag_schema()
+        if schema is None:
+            return None
+        names = schema.get(parts[1])
+        bags = names.get(parts[2]) if isinstance(names, dict) else None
+        spec = bags.get(parts[3]) if isinstance(bags, dict) else None
+        shape = getattr(spec, "shape", None)
+        return shape if shape in ("list", "scalar") else None
 
     @property
     def stack(self) -> str:
@@ -543,7 +622,10 @@ class ParsedContext:
 
     def scalar_source_files(self, path: str) -> list[str]:
         """Return source_files of a scalar-shape section (status ok|partial|
-        pending_enrichment), else []."""
+        pending_enrichment), else []. The shape comes from the schema, so a
+        scalar section carrying stray `items` (old `secrets`) still routes its
+        files; only a section the schema does not know falls back to "has
+        `items` → list"."""
         payload = self.payload_at(path)
         # `partial` routes like `ok` (see section_items) — e.g. a partial
         # admin_authz_coverage still lists the admin controllers to audit.
@@ -552,9 +634,8 @@ class ParsedContext:
         # never enriched must not drop them from the workers' scope.
         if not payload or payload.get("status") not in ("ok", "partial", "pending_enrichment"):
             return []
-        # Distinguish list-shape (has `items`) from scalar (has `data` /
-        # `source_files`). Scalar sections in schema v2 carry source_files.
-        if "items" in payload:
+        shape = self.section_shape(path)
+        if shape == "list" or (shape is None and "items" in payload):
             return []
         sf = payload.get("source_files")
         if not isinstance(sf, list):
@@ -628,47 +709,38 @@ def should_trigger(wave: WaveSpec, ctx: ParsedContext) -> bool:
 # ---------------------------------------------------------------------------
 
 
-# Per-stack PSR-4 root for the conventional `App\` namespace. Used as a
-# last-resort fallback when an item omits `file` and only carries an FQN.
-# Recipes are expected to always set `file` directly (canonical contract);
-# this map exists only for legacy / edge items.
-_APP_NAMESPACE_ROOTS: dict[str, str] = {
-    "symfony": "src",
-    "laravel": "app",
-}
+def _item_file(
+    item: dict[str, Any],
+    stack: str = "unknown",
+    user_exclude: tuple[str, ...] = (),
+) -> Optional[str]:
+    r"""Project-relative file of a section item, or None.
 
-
-def _item_file(item: dict[str, Any], stack: str = "unknown") -> Optional[str]:
-    r"""Extract project-relative file path from a section item.
-
-    Schema v2 items SHOULD carry a `file` key (recipe contract). Falls back to
-    `path` / `template`, then FQN→PSR-4 derivation as a last resort. The
-    fallback uses `_APP_NAMESPACE_ROOTS[stack]` to map `App\` to the right
-    directory (`src/` for Symfony, `app/` for Laravel). Stacks without an
-    `App\` convention skip the App-prefix branch.
+    `file` / `path` / `template` win. Otherwise only an `App\` handler class
+    gets a path, by the same rule sanity uses to decide the item is routed
+    (`vc.legacy_app_fqn_path`), and that path is dropped when the user
+    excluded it — the extractor never emits an explicit `file` there, so the
+    fallback must not reintroduce it. A vendor or other-namespace FQN and a
+    service id have no derivable path: only recon can give them a file.
     """
-    for key in ("file", "path", "template"):
+    for key in vc._ITEM_FILE_KEYS:
         v = item.get(key)
-        if isinstance(v, str) and v:
+        if isinstance(v, str) and v.strip():
             return v
-    app_root = _APP_NAMESPACE_ROOTS.get(stack)
-    for key in ("controller", "class", "handler", "subscriber"):
-        v = item.get(key)
-        if not isinstance(v, str) or not v:
-            continue
-        # PHP FQN may carry a leading backslash (`\App\Controller\X`); strip
-        # it so split doesn't yield an empty first segment.
-        fqn = v.split("::", 1)[0].lstrip("\\")
-        parts = fqn.split("\\")
-        if not parts or not parts[0]:
-            continue
-        if parts[0] == "App":
-            if app_root is None:
-                # Unknown stack — App\ has no canonical root. Skip fallback.
-                return None
-            return app_root + "/" + "/".join(parts[1:]) + ".php"
-        return "/".join(parts) + ".php"
-    return None
+    handler = next((h for h in (vc._handler_class(item.get(k)) for k in vc._HANDLER_KEYS) if h), "")
+    legacy = vc.legacy_app_fqn_path(handler, stack) if handler else None
+    if legacy is None or vc._user_excluded(legacy, user_exclude):
+        return None
+    return legacy
+
+
+def _vendor_entry_allowed(item: dict[str, Any]) -> bool:
+    """True when recon resolved the item to a non-core composer package."""
+    package = item.get("package")
+    return (
+        isinstance(package, str) and bool(package)
+        and not package.startswith(FRAMEWORK_CORE_PACKAGE_PREFIXES)
+    )
 
 
 def _matches_scope_glob(file_path: str, glob_pattern: str) -> bool:
@@ -704,14 +776,16 @@ def collect_files(
     """Collect unique file paths from list-shape section items."""
     collected: set[str] = set()
     stack = ctx.stack
+    user_exclude = ctx.user_exclude
     for path in section_paths:
         for item in ctx.section_items(path):
             if not _kind_filter_passes(path, item, relevant_kinds):
                 continue
-            file_path = _item_file(item, stack=stack)
+            file_path = _item_file(item, stack=stack, user_exclude=user_exclude)
             if not file_path:
                 continue
-            if not include_vendor and _is_vendor_path(file_path):
+            if (not include_vendor and _is_vendor_path(file_path)
+                    and not _vendor_entry_allowed(item)):
                 continue
             if not include_tests and _is_tests_path(file_path):
                 continue
@@ -782,6 +856,7 @@ def collect_entry_points(
     out: set[str] = set()
     kind_set = set(entry_kinds) if entry_kinds else None
     stack = ctx.stack
+    user_exclude = ctx.user_exclude
     for path in section_paths:
         for item in ctx.section_items(path):
             if path == "attack_surface" and kind_set is not None:
@@ -794,7 +869,7 @@ def collect_entry_points(
                 or item.get("handler")
                 or item.get("controller")
                 or item.get("class")
-                or _item_file(item, stack=stack)
+                or _item_file(item, stack=stack, user_exclude=user_exclude)
             )
             if isinstance(label, str) and label:
                 out.add(label)

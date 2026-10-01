@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import io
 import json
 import sys
@@ -10,6 +11,8 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from typing import Optional
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -96,9 +99,13 @@ def _build_context(
     *,
     framework: str = "symfony",
     recipe: str = "symfony",
+    exclude_paths_user: tuple[str, ...] = (),
     **section_overrides: str,
 ) -> Path:
     fm = BASE_FRONTMATTER_TEMPLATE.format(framework=framework, recipe=recipe)
+    if exclude_paths_user:
+        listed = "".join(f"  - {x}\n" for x in exclude_paths_user)
+        fm = fm.replace("recon_confidence:", f"exclude_paths_user:\n{listed}recon_confidence:")
     body = _all_sections(**section_overrides)
     f = tempfile.NamedTemporaryFile("w", suffix=".md", delete=False)
     f.write(fm + body)
@@ -1421,11 +1428,42 @@ class ItemFileFqnTests(unittest.TestCase):
         item = {"class": "App\\Foo"}
         self.assertIsNone(pw._item_file(item))
 
-    def test_non_app_namespace_passes_through(self):
-        """Non-App\\ FQNs return slash-converted form regardless of stack."""
+    def test_non_app_namespace_has_no_file(self):
+        """A vendor / other-namespace FQN has no derivable path: slash-converting
+        it fabricated non-existent target_files."""
         item = {"class": "Acme\\Domain\\Order"}
-        self.assertEqual(pw._item_file(item, stack="symfony"), "Acme/Domain/Order.php")
-        self.assertEqual(pw._item_file(item, stack="laravel"), "Acme/Domain/Order.php")
+        self.assertIsNone(pw._item_file(item, stack="symfony"))
+        self.assertIsNone(pw._item_file(item, stack="laravel"))
+
+    def test_service_id_has_no_file(self):
+        self.assertIsNone(pw._item_file({"handler": "acme.controller.preview"}, stack="symfony"))
+        self.assertIsNone(pw._item_file({"controller": "error_controller::preview"}, stack="symfony"))
+
+    def test_first_handler_key_decides(self):
+        """Same key order as sanity: a non-App first handler is not skipped in
+        favour of an App one further down."""
+        item = {"controller": "Acme\\Ctl::run", "class": "App\\Controller\\Foo"}
+        self.assertIsNone(pw._item_file(item, stack="symfony"))
+
+    def test_list_handler_resolves_like_sanity(self):
+        item = {"controller": ["App\\Controller\\Foo", "index"]}
+        self.assertEqual(pw._item_file(item, stack="symfony"), "src/Controller/Foo.php")
+
+    def test_app_fallback_respects_user_exclude(self):
+        item = {"controller": "App\\Controller\\Legacy\\OldController::index"}
+        self.assertIsNone(pw._item_file(item, stack="symfony", user_exclude=("src/Controller/Legacy",)))
+        self.assertIsNone(pw._item_file(item, stack="symfony", user_exclude=("src/*/Legacy",)))
+        self.assertEqual(
+            pw._item_file(item, stack="symfony", user_exclude=("src/Controller/Other",)),
+            "src/Controller/Legacy/OldController.php",
+        )
+
+    def test_user_exclude_does_not_touch_an_explicit_file(self):
+        item = {"file": "src/Controller/Legacy/OldController.php"}
+        self.assertEqual(
+            pw._item_file(item, stack="symfony", user_exclude=("src/Controller/Legacy",)),
+            "src/Controller/Legacy/OldController.php",
+        )
 
 
 class VendorPathRemoveprefixTests(unittest.TestCase):
@@ -1527,9 +1565,8 @@ class TargetFilesPreciseCountTests(unittest.TestCase):
             self.assertEqual(len(w1), 1, "single chunk for ≤50 files")
             target = set(w1[0]["target_files"])
             # http_route, http_route_admin, cli_command, message_handler are W1
-            # entry kinds; event_listener IS NOT. config/security.yaml is the
-            # default auth_layer scalar source_file, now routed into W1's
-            # project-mode target_files (Phase A).
+            # entry kinds; event_listener IS NOT. config/security.yaml and .env
+            # are the default auth_layer / secrets scalar source_files.
             self.assertEqual(
                 target,
                 {
@@ -1539,6 +1576,7 @@ class TargetFilesPreciseCountTests(unittest.TestCase):
                     "src/Repository/UserRepo.php",
                     "src/Repository/PostRepo.php",
                     "config/security.yaml",
+                    ".env",
                 },
             )
         finally:
@@ -2141,6 +2179,520 @@ class PartialSectionRouting(unittest.TestCase):
         }}}}})
         self.assertEqual(
             ctx.section_items("recon_bags.addon.easyadmin.crud_controllers"), [])
+
+
+# ---------------------------------------------------------------------------
+# Routing by declared section shape, vendor labels, new bags (5.3.0).
+# ---------------------------------------------------------------------------
+
+
+_ALL_WAVES_TRIGGERS = {
+    "output_renderers": "status: ok\nitems:\n  - kind: template\n    file: templates/home.html.twig",
+    "file_operations": "status: ok\nitems:\n  - kind: file_op\n    file: src/Service/Upload.php",
+    "fintech_markers": "status: ok\nitems:\n  - kind: fintech\n    file: src/Payment/Ledger.php",
+}
+
+
+def _files_by_wave(plan: list[dict]) -> dict[str, set[str]]:
+    out: dict[str, set[str]] = {}
+    for s in plan:
+        out.setdefault(s["wave_id"], set()).update(s["target_files"])
+    return out
+
+
+def _plan_files(exploratory: bool = True, include_vendor: bool = False, **kwargs) -> dict[str, set[str]]:
+    p = _build_context(**kwargs)
+    try:
+        plan = pw.build_plan(pw.parse_context(p), plugin_root=PLUGIN_ROOT,
+                             exploratory=exploratory, include_vendor=include_vendor)
+    finally:
+        p.unlink()
+    return _files_by_wave(plan)
+
+
+def _bag(stack: str, key: str, body: str) -> str:
+    """recon_bags yaml with one bag; `body` is the payload at 6-space indent."""
+    indented = textwrap.indent(textwrap.dedent(body).strip(), "      ")
+    return f"stack:\n  {stack}:\n    {key}:\n{indented}"
+
+
+class SectionShapeTests(unittest.TestCase):
+    def _ctx(self, recipe: Optional[str] = "symfony") -> "pw.ParsedContext":
+        fm = {"recipe_used": recipe} if recipe is not None else {}
+        return pw.ParsedContext(frontmatter=fm, sections={})
+
+    def test_core_sections(self):
+        ctx = self._ctx()
+        self.assertEqual(ctx.section_shape("attack_surface"), "list")
+        self.assertEqual(ctx.section_shape("secrets"), "scalar")
+        self.assertEqual(ctx.section_shape("auth_layer"), "scalar")
+
+    def test_core_sections_without_recipe(self):
+        self.assertEqual(self._ctx(None).section_shape("secrets"), "scalar")
+
+    def test_bags_of_the_current_recipe(self):
+        ctx = self._ctx("symfony")
+        self.assertEqual(ctx.section_shape("recon_bags.stack.symfony.authenticators"), "list")
+        self.assertEqual(ctx.section_shape("recon_bags.stack.symfony.firewalls"), "scalar")
+        self.assertEqual(ctx.section_shape("recon_bags.addon.easyadmin.crud_controllers"), "list")
+        lv = self._ctx("laravel")
+        self.assertEqual(lv.section_shape("recon_bags.stack.laravel.graphql_resolvers"), "list")
+        self.assertEqual(lv.section_shape("recon_bags.stack.laravel.middleware_groups"), "scalar")
+
+    def test_unknown_paths(self):
+        ctx = self._ctx("symfony")
+        for path in (
+            "recon_bags.stack.symfony.no_such_bag",
+            "recon_bags.stack.laravel.policies",   # another recipe's bag
+            "framework_specific.voters",            # pre-rename layout
+            "recon_bags.stack.symfony",
+            "no_such_core_section",
+        ):
+            with self.subTest(path=path):
+                self.assertIsNone(ctx.section_shape(path))
+
+    def test_unusable_recipe_used_is_silent(self):
+        for recipe in ("no_such_recipe", "../symfony", "recipes.symfony", "generic_php", None):
+            with self.subTest(recipe=recipe):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    shape = self._ctx(recipe).section_shape("recon_bags.stack.symfony.voters")
+                self.assertIsNone(shape)
+                self.assertEqual(err.getvalue(), "")
+
+    def test_existing_recipe_failing_import_warns_once(self):
+        ctx = self._ctx("symfony")
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"recon.recipes.symfony": None}), \
+                contextlib.redirect_stderr(err):
+            shapes = [ctx.section_shape("recon_bags.stack.symfony.firewalls") for _ in range(3)]
+            self.assertEqual(ctx.scalar_source_files("recon_bags.stack.symfony.firewalls"), [])
+        self.assertEqual(shapes, [None, None, None])
+        lines = [ln for ln in err.getvalue().splitlines() if ln]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Warning: recipe schema 'symfony' failed to import (", lines[0])
+        self.assertIn("section shapes fall back to the legacy rule", lines[0])
+
+    def test_failing_import_falls_back_to_legacy_rule(self):
+        ctx = pw.ParsedContext(frontmatter={"recipe_used": "symfony"}, sections={"recon_bags": {
+            "stack": {"symfony": {"firewalls": {
+                "status": "ok", "items": [], "source_files": ["config/packages/security.yaml"],
+            }}}}})
+        with mock.patch.dict(sys.modules, {"recon.recipes.symfony": None}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(ctx.scalar_source_files("recon_bags.stack.symfony.firewalls"), [])
+
+
+class ShapeDrivenSourceFilesTests(unittest.TestCase):
+    """`source_files` route by the schema's shape, not by the presence of `items`."""
+
+    _SECRETS = {
+        "hybrid": textwrap.dedent("""\
+            status: ok
+            data:
+              hardcoded_count: 1
+            items:
+              - file: config/app.php
+                line: 3
+            source_files:
+              - .env
+              - .env.dist
+        """).strip(),
+        "old_items_only": textwrap.dedent("""\
+            status: ok
+            items:
+              - file: .env
+                line: 4
+              - file: .env.dist
+                line: 2
+        """).strip(),
+        "new_data_only": textwrap.dedent("""\
+            status: ok
+            data:
+              hardcoded_secrets:
+                - file: .env
+                  line: 4
+                  key: APP_SECRET
+                  is_real_secret: true
+                  severity: high
+            source_files:
+              - .env
+              - .env.dist
+        """).strip(),
+    }
+
+    def test_secrets_files_reach_w1_w4_winf_in_every_shape(self):
+        for variant, body in self._SECRETS.items():
+            with self.subTest(variant=variant):
+                files = _plan_files(secrets=body)
+                for wave in ("W1", "W4", "WINF"):
+                    self.assertIn(".env", files[wave], f"{variant}: .env missing in {wave}")
+                    self.assertIn(".env.dist", files[wave], f"{variant}: .env.dist missing in {wave}")
+
+    def test_secrets_in_w1_section_paths(self):
+        w1 = next(w for w in pw.WAVES if w.wave_id == "W1")
+        self.assertIn("secrets", w1.relevant_section_paths)
+
+    def test_list_section_source_files_not_routed(self):
+        matrix = _bag("symfony", "routes_authz_matrix", """\
+            status: ok
+            items:
+              - route: home
+                file: src/Controller/HomeController.php
+            source_files:
+              - config/packages/security.yaml
+        """)
+        files = _plan_files(recon_bags=matrix)
+        self.assertIn("src/Controller/HomeController.php", files["W2"])
+        for wave, fs in files.items():
+            with self.subTest(wave=wave):
+                self.assertNotIn("config/packages/security.yaml", fs)
+
+    def test_list_bag_without_items_key_does_not_route_source_files(self):
+        auth = _bag("symfony", "authenticators", """\
+            status: partial
+            reason: "config_uninterpreted: security: no_console"
+            source_files:
+              - config/packages/security.yaml
+        """)
+        p = _build_context(recon_bags=auth)
+        try:
+            ctx = pw.parse_context(p)
+            self.assertEqual(ctx.scalar_source_files("recon_bags.stack.symfony.authenticators"), [])
+        finally:
+            p.unlink()
+
+    def test_unknown_shape_keeps_the_legacy_rule(self):
+        sections = {"framework_specific": {"voters": {
+            "status": "ok", "source_files": ["config/packages/security.yaml"],
+        }}, "recon_bags": {"stack": {"symfony": {"firewalls": {
+            "status": "ok", "items": [], "source_files": ["config/packages/security.yaml"],
+        }}}}}
+        legacy = pw.ParsedContext(frontmatter={}, sections=sections)
+        self.assertEqual(legacy.scalar_source_files("framework_specific.voters"),
+                         ["config/packages/security.yaml"])
+        self.assertEqual(legacy.scalar_source_files("recon_bags.stack.symfony.firewalls"), [])
+        # The same payload under a loadable recipe is scalar: its files route.
+        typed = pw.ParsedContext(frontmatter={"recipe_used": "symfony"}, sections=sections)
+        self.assertEqual(typed.scalar_source_files("recon_bags.stack.symfony.firewalls"),
+                         ["config/packages/security.yaml"])
+
+
+class AppFallbackExcludeTests(unittest.TestCase):
+    _SURFACE = textwrap.dedent("""\
+        status: ok
+        items:
+          - kind: http_route
+            identifier: legacy_page
+            handler: App\\Controller\\Legacy\\OldController::index
+            file: ""
+          - kind: http_route
+            identifier: home
+            handler: App\\Controller\\HomeController::index
+            file: ""
+    """).strip()
+
+    def test_excluded_fallback_path_not_routed_but_route_stays_visible(self):
+        p = _build_context(attack_surface=self._SURFACE, exclude_paths_user=("src/Controller/Legacy",))
+        try:
+            plan = pw.build_plan(pw.parse_context(p), plugin_root=PLUGIN_ROOT, exploratory=True)
+        finally:
+            p.unlink()
+        all_files = {f for s in plan for f in s["target_files"]}
+        self.assertNotIn("src/Controller/Legacy/OldController.php", all_files)
+        self.assertIn("src/Controller/HomeController.php", all_files)
+        w1 = next(s for s in plan if s["wave_id"] == "W1")
+        self.assertIn("legacy_page", w1["entry_points_in_scope"])
+        self.assertIn("home", w1["entry_points_in_scope"])
+
+    def test_without_exclude_the_old_fallback_still_routes(self):
+        files = _plan_files(attack_surface=self._SURFACE)
+        self.assertIn("src/Controller/Legacy/OldController.php", files["W1"])
+        self.assertIn("src/Controller/HomeController.php", files["W1"])
+
+    def test_non_app_and_service_id_handlers_route_no_file(self):
+        surface = textwrap.dedent("""\
+            status: ok
+            items:
+              - kind: http_route
+                identifier: vendor_page
+                handler: Acme\\Bundle\\Controller\\PageController::show
+                file: ""
+              - kind: http_route
+                identifier: _preview_error
+                handler: error_controller::preview
+                file: ""
+        """).strip()
+        p = _build_context(attack_surface=surface)
+        try:
+            plan = pw.build_plan(pw.parse_context(p), plugin_root=PLUGIN_ROOT, exploratory=True)
+        finally:
+            p.unlink()
+        all_files = {f for s in plan for f in s["target_files"]}
+        self.assertFalse({f for f in all_files if f.startswith(("Acme/", "error_controller"))}, all_files)
+        w1 = next(s for s in plan if s["wave_id"] == "W1")
+        self.assertIn("vendor_page", w1["entry_points_in_scope"])
+        self.assertIn("_preview_error", w1["entry_points_in_scope"])
+
+
+class SanityPlannerParityTests(unittest.TestCase):
+    """Sanity reports no miss for an entry item only when the planner routes
+    its file, and the planner drops an item's file only when sanity reports
+    it — otherwise a file-less entry point would vanish silently."""
+
+    def test_entry_items_agree(self):
+        handlers = {
+            "app_routed": "App\\Controller\\HomeController::index",
+            "app_excluded": "App\\Controller\\Legacy\\OldController::index",
+            "app_not_on_disk": "App\\Controller\\GoneController::index",
+            "vendor_fqn": "Acme\\Bundle\\Controller\\PageController::show",
+            "service_id": "acme.controller.preview",
+        }
+        items = "".join(
+            f"  - kind: http_route\n    identifier: {name}\n    handler: {h}\n    file: \"\"\n"
+            for name, h in handlers.items()
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for rel in ("src/Controller/HomeController.php", "src/Controller/Legacy/OldController.php"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text("<?php\n", encoding="utf-8")
+            ctx_path = _build_context(attack_surface=f"status: ok\nitems:\n{items}".rstrip(),
+                                      exclude_paths_user=("src/Controller/Legacy",))
+            try:
+                text = ctx_path.read_text(encoding="utf-8")
+                ctx = pw.parse_context(ctx_path)
+            finally:
+                ctx_path.unlink()
+            res = pw.vc.ValidationResult()
+            pw.vc._check_entry_files(root, pw.vc._section_payloads(text), ctx.stack, ctx.user_exclude, res)
+        reported_text = " ".join(res.warnings) + " ".join(g["reason"] for g in res.gaps)
+        routed = {f for s in pw.build_plan(ctx, plugin_root=PLUGIN_ROOT) for f in s["target_files"]}
+        for name, handler in handlers.items():
+            with self.subTest(item=name):
+                cls = handler.split("::", 1)[0]
+                reported = cls in reported_text
+                legacy = pw.vc.legacy_app_fqn_path(cls, "symfony")
+                is_routed = legacy is not None and legacy in routed
+                self.assertTrue(reported or is_routed, f"{name}: neither routed nor reported")
+                if not reported:
+                    self.assertTrue(is_routed, f"{name}: sanity says routed, planner dropped it")
+        self.assertIn("src/Controller/HomeController.php", routed)
+        self.assertNotIn("src/Controller/Legacy/OldController.php", routed)
+
+    def test_entry_sections_are_routed_by_a_focused_wave(self):
+        for path in pw.vc.ENTRY_SECTION_PATHS:
+            parts = path.split(".")
+            stacks = [parts[2]] if parts[0] == "recon_bags" else ["symfony", "laravel"]
+            for stack in stacks:
+                with self.subTest(path=path, stack=stack):
+                    self.assertTrue(
+                        any(path in pw.resolved_section_paths(w, stack) for w in pw.WAVES),
+                        f"{path} is an entry section sanity trusts the planner to route",
+                    )
+
+
+class VendorPackageRoutingTests(unittest.TestCase):
+    def _surface(self, package: Optional[str]) -> str:
+        pkg = f"\n    package: {package}" if package is not None else ""
+        return (
+            "status: ok\nitems:\n"
+            "  - kind: http_route\n    identifier: health\n"
+            "    handler: Acme\\HealthBundle\\Controller\\HealthController::check\n"
+            f"    file: vendor/acme/health-bundle/src/Controller/HealthController.php{pkg}"
+        )
+
+    _FILE = "vendor/acme/health-bundle/src/Controller/HealthController.php"
+
+    def test_labelled_third_party_package_is_routed(self):
+        files = _plan_files(attack_surface=self._surface("acme/health-bundle"))
+        self.assertIn(self._FILE, files["W1"])
+        self.assertIn(self._FILE, files["WINF"])
+
+    def test_framework_core_and_unlabelled_vendor_files_are_dropped(self):
+        for package in ("symfony/framework-bundle", None, '""'):
+            with self.subTest(package=package):
+                files = _plan_files(attack_surface=self._surface(package))
+                self.assertFalse(any(self._FILE in fs for fs in files.values()))
+
+    def test_include_vendor_keeps_everything(self):
+        for package in ("symfony/framework-bundle", None):
+            with self.subTest(package=package):
+                files = _plan_files(attack_surface=self._surface(package), include_vendor=True)
+                self.assertIn(self._FILE, files["W1"])
+
+    def test_vendor_entry_allowed(self):
+        allowed = pw._vendor_entry_allowed
+        self.assertTrue(allowed({"package": "acme/security-bundle"}))
+        for package in ("symfony/security-http", "laravel/framework", "illuminate/routing", "", None, 3):
+            with self.subTest(package=package):
+                self.assertFalse(allowed({"package": package}))
+        self.assertFalse(allowed({}))
+
+    def test_label_does_not_exempt_tests_or_scope(self):
+        surface = (
+            "status: ok\nitems:\n"
+            "  - kind: http_route\n    identifier: t\n"
+            "    file: tests/Fixtures/AuthController.php\n    package: acme/x"
+        )
+        files = _plan_files(attack_surface=surface)
+        self.assertFalse(any("tests/Fixtures/AuthController.php" in fs for fs in files.values()))
+
+
+class ErrorHandlerRoutingTests(unittest.TestCase):
+    def test_error_handler_reaches_w1_w3_winf_only(self):
+        surface = textwrap.dedent("""\
+            status: ok
+            items:
+              - kind: error_handler
+                surface_type: entry
+                identifier: framework.error_controller
+                handler: Acme\\ErrorBundle\\Controller\\ErrorController::show
+                file: vendor/acme/error-bundle/src/Controller/ErrorController.php
+                package: acme/error-bundle
+                source: console:debug_config
+                methods: []
+                guards: []
+                line: 0
+        """).strip()
+        p = _build_context(attack_surface=surface, **_ALL_WAVES_TRIGGERS)
+        try:
+            plan = pw.build_plan(pw.parse_context(p), plugin_root=PLUGIN_ROOT, exploratory=True)
+        finally:
+            p.unlink()
+        files = _files_by_wave(plan)
+        self.assertEqual(set(files), {"W1", "W2", "W3", "W4", "W5", "W6", "WINF"})
+        target = "vendor/acme/error-bundle/src/Controller/ErrorController.php"
+        for wave in ("W1", "W3", "WINF"):
+            self.assertIn(target, files[wave], wave)
+        for wave in ("W2", "W4", "W5", "W6"):
+            self.assertNotIn(target, files[wave], wave)
+        eps = {s["wave_id"]: s["entry_points_in_scope"] for s in plan}
+        self.assertIn("framework.error_controller", eps["W1"])
+        self.assertIn("framework.error_controller", eps["W3"])
+        self.assertNotIn("framework.error_controller", eps["W2"])
+
+
+class NewBagRoutingTests(unittest.TestCase):
+    def _waves_with(self, target: str, **kwargs) -> set[str]:
+        files = _plan_files(**_ALL_WAVES_TRIGGERS, **kwargs)
+        return {w for w, fs in files.items() if target in fs}
+
+    def test_graphql_resolvers_reach_w1_w2_winf(self):
+        for stack in ("symfony", "laravel"):
+            with self.subTest(stack=stack):
+                root = "src" if stack == "symfony" else "app"
+                bag = _bag(stack, "graphql_resolvers", f"""\
+                    status: ok
+                    items:
+                      - file: {root}/GraphQL/Query/OrderQuery.php
+                        rule: webonyx_signature
+                """)
+                waves = self._waves_with(f"{root}/GraphQL/Query/OrderQuery.php",
+                                         framework=stack, recipe=stack, recon_bags=bag)
+                self.assertEqual(waves, {"W1", "W2", "WINF"})
+
+    def test_many_resolvers_autosplit_on_opus(self):
+        items = "\n".join(
+            f"  - file: src/GraphQL/Resolver/R{i:03d}.php\n    rule: webonyx_signature"
+            for i in range(120)
+        )
+        bag = _bag("symfony", "graphql_resolvers", f"status: ok\nitems:\n{items}")
+        p = _build_context(recon_bags=bag)
+        try:
+            plan = pw.build_plan(pw.parse_context(p), plugin_root=PLUGIN_ROOT)
+        finally:
+            p.unlink()
+        w1 = [s for s in plan if s["wave_id"] == "W1"]
+        # 120 resolvers + the default auth_layer / secrets source files.
+        self.assertEqual(len(w1), 3)
+        self.assertTrue(all(s["model"] == "opus" and len(s["target_files"]) <= pw.OPUS_SPLIT for s in w1))
+        routed = {f for s in w1 for f in s["target_files"]}
+        self.assertEqual(sum(f.startswith("src/GraphQL/Resolver/") for f in routed), 120)
+
+    def test_authenticators_reach_w1_and_winf_only(self):
+        bag = _bag("symfony", "authenticators", """\
+            status: ok
+            items:
+              - class: App\\Security\\ApiTokenAuthenticator
+                file: src/Security/ApiTokenAuthenticator.php
+                line: 12
+                firewalls: [api]
+                origin: both
+              - class: Acme\\SecurityBundle\\Authenticator\\HeaderAuthenticator
+                file: vendor/acme/security-bundle/src/Authenticator/HeaderAuthenticator.php
+                line: 9
+                firewalls: [api]
+                origin: security_config
+                package: acme/security-bundle
+        """)
+        for target in ("src/Security/ApiTokenAuthenticator.php",
+                       "vendor/acme/security-bundle/src/Authenticator/HeaderAuthenticator.php"):
+            with self.subTest(target=target):
+                self.assertEqual(self._waves_with(target, recon_bags=bag), {"W1", "WINF"})
+
+    def test_previously_unrouted_bags(self):
+        cases = (
+            ("symfony", "serializer_groups", "src/Dto/OrderView.php", {"W4", "WINF"}),
+            ("symfony", "doctrine_listeners", "src/EventListener/AuditListener.php", {"W4", "WINF"}),
+            ("laravel", "service_providers", "app/Providers/AuthServiceProvider.php", {"W1", "WINF"}),
+        )
+        for stack, key, target, expected in cases:
+            with self.subTest(bag=key):
+                bag = _bag(stack, key, f"status: ok\nitems:\n  - file: {target}")
+                self.assertEqual(
+                    self._waves_with(target, framework=stack, recipe=stack, recon_bags=bag), expected,
+                )
+
+
+class BagRoutingStructureTests(unittest.TestCase):
+    """Every recipe bag is routed by a focused wave or explicitly refused."""
+
+    @staticmethod
+    def _schema_paths() -> dict[str, set[str]]:
+        out: dict[str, set[str]] = {}
+        for recipe in pw.available_recipes():
+            schema = getattr(importlib.import_module(f"recon.recipes.{recipe}"), "RECON_BAGS_SCHEMA", None)
+            paths = out.setdefault(recipe, set())
+            for kind, names in (schema or {}).items():
+                for name, bags in names.items():
+                    paths.update(f"recon_bags.{kind}.{name}.{key}" for key in bags)
+        return out
+
+    def test_every_schema_bag_is_routed_or_listed_as_unrouted(self):
+        for recipe, paths in self._schema_paths().items():
+            routed = {p for w in pw.WAVES for p in pw.resolved_section_paths(w, recipe)}
+            for path in sorted(paths):
+                with self.subTest(recipe=recipe, bag=path):
+                    self.assertTrue(
+                        path in routed or path in pw.UNROUTED_BAGS,
+                        f"{path}: add it to CONCEPT_RESOLVERS or UNROUTED_BAGS",
+                    )
+
+    def test_every_resolver_path_exists_in_its_recipe_schema(self):
+        schemas = self._schema_paths()
+        for (stack, concept), paths in pw.CONCEPT_RESOLVERS.items():
+            self.assertIn(stack, schemas, f"CONCEPT_RESOLVERS names unknown recipe {stack!r}")
+            for path in paths:
+                with self.subTest(stack=stack, concept=concept, path=path):
+                    self.assertIn(path, schemas[stack])
+
+    def test_every_resolver_concept_is_consumed_by_a_focused_wave(self):
+        used = {c for w in pw.WAVES for c in w.relevant_concepts}
+        for (stack, concept) in pw.CONCEPT_RESOLVERS:
+            with self.subTest(stack=stack, concept=concept):
+                self.assertIn(concept, used)
+
+    def test_unrouted_bags_exist_and_are_not_routed(self):
+        schemas = self._schema_paths()
+        for path, reason in pw.UNROUTED_BAGS.items():
+            with self.subTest(bag=path):
+                self.assertTrue(reason)
+                owners = [r for r, ps in schemas.items() if path in ps]
+                self.assertTrue(owners, f"{path} is in no recipe schema — stale entry")
+                for recipe in owners:
+                    routed = {p for w in pw.WAVES for p in pw.resolved_section_paths(w, recipe)}
+                    self.assertNotIn(path, routed, f"{path} is routed — drop it from UNROUTED_BAGS")
 
 
 if __name__ == "__main__":
