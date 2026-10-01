@@ -202,6 +202,14 @@ class SecretsContract(unittest.TestCase):
         self.assertIn("hardcoded_secrets:", result)
         self.assertNotIn("snippet", result.split("```yaml", 1)[1].split("```", 1)[0])
 
+    def test_candidates_carry_no_snippet_in_hints_and_example(self):
+        for name, hint in _recipe_hints().items():
+            with self.subTest(recipe=name):
+                self.assertIn("no snippet and no value", hint)
+        emitted = self.example.split("`new_string`:", 1)[0]
+        self.assertNotIn("snippet:", emitted)
+        self.assertIn("key: api_key", emitted)
+
     def test_no_value_copy_rule_names_redaction(self):
         rule = next(ln for ln in self.prompt.splitlines() if ln.startswith("6. **Do NOT copy secret values"))
         self.assertIn("<redacted>", rule)

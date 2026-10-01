@@ -249,7 +249,8 @@ class BuildInventorySmokeTests(unittest.TestCase):
         candidates = payload.data["candidates"]
         self.assertTrue(any(c["regex_match"] == "stripe_live_key" for c in candidates),
                         f"sk_live_ secret not flagged: {candidates!r}")
-        self.assertFalse(any("FAKE_FIXTURE_KEY" in c["snippet"] for c in candidates), candidates)
+        for c in candidates:
+            self.assertEqual(set(c), {"file", "line", "key", "regex_match"}, c)
 
     def test_secrets_hint_targets_hardcoded_secrets_not_items(self):
         hint = self.result.core["secrets"].enrichment_hint
@@ -656,64 +657,6 @@ class FrameworkSpecificSchemaTests(unittest.TestCase):
         spec = laravel.RECON_BAGS_SCHEMA["stack"]["laravel"]["graphql_layer"]
         self.assertEqual(spec.shape, "scalar")
         self.assertFalse(spec.required)
-
-
-# ---------------------------------------------------------------------------
-# Secret snippet masking
-# ---------------------------------------------------------------------------
-
-
-# Synthetic values; each must never appear verbatim in CONTEXT.md.
-RAW_SECRETS = {
-    "stripe": "sk_live_SYNTHETIC0000aaaa1111bbbb",
-    "aws": "AKIASYNTHETIC00000AB",
-    "kv": "Zq8vT3kLm9PxR2sWsynthetic",
-    "dsn_userinfo": "acme:Synth3ticPass",
-}
-
-
-class SecretSnippetMaskingTests(unittest.TestCase):
-    def test_mask_formats(self):
-        mask = laravel._mask_secret_snippet
-        self.assertEqual(mask("const K = 'sk_live_abcdefgh1234';"), "const K = 'sk_live_<redacted:12>';")
-        self.assertEqual(mask("'secret' => 'abcdef123456',"), "'secret' => '<redacted:12>',")
-        self.assertEqual(mask("'url' => 'redis://u:p4ss@h:6379',"), "'url' => 'redis://<redacted:6>@h:6379',")
-        self.assertEqual(mask("'password' => env('DB_PASSWORD'),"), "'password' => env('DB_PASSWORD'),")
-        self.assertEqual(mask("'key' => 'changeme',"), "'key' => 'changeme',")
-
-    @unittest.skipUnless(_php_available(), "php CLI required for extractor invocation")
-    def test_context_md_carries_no_raw_secret_value(self):
-        import recon_inventory
-        with tempfile.TemporaryDirectory() as td:
-            project = Path(td) / "project"
-            project.mkdir()
-            (project / "composer.json").write_text(
-                json.dumps({"require": {"laravel/framework": "^10.0"}}), encoding="utf-8")
-            (project / "app" / "Services").mkdir(parents=True)
-            (project / "app" / "Services" / "Billing.php").write_text(
-                "<?php\n\nnamespace App\\Services;\n\nfinal class Billing\n{\n"
-                f"    private const STRIPE = '{RAW_SECRETS['stripe']}';\n"
-                f"    private array $opts = ['api_key' => '{RAW_SECRETS['kv']}'];\n"
-                "}\n", encoding="utf-8")
-            (project / "config").mkdir()
-            (project / "config" / "services.php").write_text(
-                "<?php\n\nreturn [\n"
-                f"    'ses' => ['key' => '{RAW_SECRETS['aws']}'],\n"
-                f"    'cache' => ['url' => 'redis://{RAW_SECRETS['dsn_userinfo']}@AKIA0000SYNTHETIC000/0'],\n"
-                "];\n", encoding="utf-8")
-            review_root = Path(td) / "review"
-            rc = recon_inventory.cmd_inventory(project, "laravel", review_root, True)
-            self.assertEqual(rc, 0)
-            context = (review_root / "CONTEXT.md").read_text(encoding="utf-8")
-            result = laravel.build_inventory(project, plugin_root=PLUGIN_ROOT)
-        candidates = result.core["secrets"].data["candidates"]
-        self.assertGreaterEqual(len(candidates), 3, candidates)
-        for name, raw in RAW_SECRETS.items():
-            with self.subTest(secret=name):
-                self.assertNotIn(raw, context)
-                self.assertFalse(any(raw in c["snippet"] for c in candidates), candidates)
-        self.assertIn("sk_live_<redacted:", context)
-        self.assertIn("AKIA<redacted:", context)
 
 
 # ---------------------------------------------------------------------------

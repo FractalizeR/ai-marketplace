@@ -20,9 +20,10 @@ build_inventory pipeline:
 5. output_renderers — Blade templates + per-controller view() render calls.
 6. serialization / file_operations / http_clients — grep over app/ with Laravel-aware
    patterns (Crypt::decrypt, Storage facade, Http facade, Guzzle, curl_init).
-7. secrets         — bounded credential-prefix scan over app/ + config/*.php; .env in
-   source_files. Status remains pending_enrichment so the recon agent classifies
-   candidates into data.hardcoded_secrets.
+7. secrets         — bounded credential-prefix scan over app/ + config/*.php (candidates
+   are file/line/key only); git-tracked .env* in source_files. Status remains
+   pending_enrichment so the recon agent classifies candidates into
+   data.hardcoded_secrets.
 8. fintech_markers — composer-dep substring match + bcmath/Stripe/PayPal grep markers.
 9. frontend_assets — vite/webpack/Inertia detection.
 10. recon_bags.stack.laravel.*: policies, service_providers, middleware_groups,
@@ -51,6 +52,7 @@ from recon.graphql_detect import (
     discover_resolvers,
     resolvers_payload,
 )
+from recon.recipes import _secrets
 from recon.recipes._shared import expand_provider_implications
 from recon.recipes.jwt_generic_detect import detect_jwt_generic
 from recon.recipes.oauth_oidc_detect import detect_oauth_oidc
@@ -458,144 +460,9 @@ def collect_authz_usage(
     return items
 
 
-# Hardcoded-secret candidate scanner — same regex set as symfony.py for
-# consistent cross-stack reporting.
-_SECRET_CRED_REGEXES = [
-    (re.compile(r"sk_live_(?P<value>[A-Za-z0-9_-]{8,})"), "stripe_live_key"),
-    (re.compile(r"sk_test_(?P<value>[A-Za-z0-9_-]{8,})"), "stripe_test_key"),
-    (re.compile(r"AIza(?P<value>[A-Za-z0-9_-]{20,})"), "google_api_key"),
-    (re.compile(r"AKIA(?P<value>[A-Z0-9]{16})"), "aws_access_key"),
-    (re.compile(r"\bxox[bpoa]-(?P<value>[A-Za-z0-9-]{10,})"), "slack_token"),
-]
-_SECRET_REGEXES = _SECRET_CRED_REGEXES + [
-    (re.compile(
-        r"['\"](?:api_?key|secret|password|token)['\"]\s*=>\s*['\"](?P<value>[^'\"]{8,})['\"]"
-    ), "key_value_pair"),
-]
-_SECRETS_CANDIDATES_CAP = 50
-
-
-# Snippet masking — the same `<redacted:N>` contract as the Symfony recipe; keep
-# the two in step. A candidate line reaches the recon agent, whose job is to
-# tell a real secret from a placeholder — so values that carry that signal
-# stay visible, and every credential-shaped value on the line is masked:
-#   masked    — vendor-key tails (a known vendor prefix such as `sk_live_`
-#               is kept in front of any masked value); whole URL userinfo
-#               (`scheme://<redacted:N>@host`); the value after a secret-like
-#               key (`=>`, `:`, `=`), the argument of a
-#               `->set*Password|Secret|Token|Key(…)` call, and any other quoted
-#               literal of ≥ 20 token characters mixing letters and digits.
-#   visible   — empty values, obvious placeholders (whole value: `changeme`,
-#               `secret`, `xxx`, `<…>`, `***`, `your_…`, …) and unquoted code
-#               (`$var`, `env(...)` and other calls, `Class::CONST`, CONSTANT,
-#               literals).
-# Unlike Symfony there are no lookalike keys: Laravel has no option names such
-# as `csrf_token` whose values are ids, so every secret-word key is masked.
-_SNIPPET_KEY_RE = re.compile(
-    r"(?i)(?<![\w-])(?P<qk>['\"]?)(?P<key>[\w.-]*?"
-    r"(?:api_?key|secret(?:_?key)?|access_?key|auth_?key|signing_?key|encryption_?key"
-    r"|private_?key|password|passphrase|passwd|pwd|token|dsn|credentials?))"
-    r"(?P=qk)(?P<sep>\s*(?:=>|:|=)\s*)"
-    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;)\]}{]+)"
-)
-_SNIPPET_SETTER_RE = re.compile(
-    r"(?i)->set\w*(?:password|secret|token|key|credential)\w*\(\s*(?P<value>\"[^\"]*\"|'[^']*')"
-)
-_SNIPPET_LONG_LITERAL_RE = re.compile(r"(?P<q>['\"])(?P<inner>[A-Za-z0-9+/_=.\-]{20,})(?P=q)")
-_SNIPPET_USERINFO_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://(?P<userinfo>[^@/\s'\"]+)@")
-# Letters only, so `todo-set-real-one-2024` or `example9f8e` are NOT
-# placeholders and get masked.
-_SNIPPET_PLACEHOLDER_RE = re.compile(
-    r"(?i)(?:change[-_ ]?me(?:[-_ ][a-z]+){0,3}|secret|password|passwd|x{3,}|todo|tbd|dummy"
-    r"|example|placeholder|null|none|true|false|your[-_][a-z_-]{1,24})"
-)
-_SNIPPET_DECORATED_PLACEHOLDER_RE = re.compile(r"\*+|<[^<>]*>|~|\.{3}")
-# Kept in front of a masked span: it names the credential type for the classifier.
-_SNIPPET_VENDOR_PREFIX_RE = re.compile(r"sk_live_|sk_test_|AIza|AKIA|xox[bpoa]-|ghp_|gho_|github_pat_|glpat-|SG\.")
-_SNIPPET_CODE_RE = re.compile(r"^(?:\$|[\w\\]+\s*\(|[\w\\]+::|[A-Z_][A-Z0-9_]*$|\d+$)|->|\(")
-
-
-def _snippet_value_visible(value: str, *, quoted: bool) -> bool:
-    inner = value.strip()
-    if not inner:
-        return True
-    if _SNIPPET_DECORATED_PLACEHOLDER_RE.fullmatch(inner):
-        return True
-    core = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", inner)
-    if core and _SNIPPET_PLACEHOLDER_RE.fullmatch(core):
-        return True
-    return not quoted and bool(_SNIPPET_CODE_RE.search(inner))
-
-
-def _mask_secret_snippet(line: str) -> str:
-    spans: list[tuple[int, int]] = []
-
-    def add_value(m: re.Match, group: str = "value") -> None:
-        start, end = m.span(group)
-        value = line[start:end]
-        if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0]:
-            start, end, quoted = start + 1, end - 1, True
-        else:
-            quoted = False
-        if not _snippet_value_visible(line[start:end], quoted=quoted):
-            spans.append((start, end))
-
-    for pat, _ in _SECRET_REGEXES:
-        spans.extend(m.span("value") for m in pat.finditer(line))
-    for m in _SNIPPET_USERINFO_RE.finditer(line):
-        spans.append(m.span("userinfo"))
-    for m in _SNIPPET_KEY_RE.finditer(line):
-        add_value(m)
-    for m in _SNIPPET_SETTER_RE.finditer(line):
-        add_value(m)
-    for m in _SNIPPET_LONG_LITERAL_RE.finditer(line):
-        inner = m.group("inner")
-        if re.search(r"\d", inner) and re.search(r"[A-Za-z]", inner):
-            add_value(m, "inner")
-
-    merged: list[list[int]] = []
-    for start, end in sorted(spans):
-        prefix = _SNIPPET_VENDOR_PREFIX_RE.match(line, start)
-        if prefix and prefix.end() < end:
-            start = prefix.end()
-        if merged and start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    out = line
-    for start, end in reversed(merged):
-        out = f"{out[:start]}<redacted:{end - start}>{out[end:]}"
-    return out
-
-
-def _scan_secrets_in_files(
-    files: list[tuple[str, Path]],
-    regexes: list[tuple[re.Pattern[str], str]],
-    candidates: list[dict],
-) -> bool:
-    for rel, abs_path in files:
-        if len(candidates) >= _SECRETS_CANDIDATES_CAP:
-            return True
-        text = _read_text_safe(abs_path)
-        if text is None:
-            continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if len(candidates) >= _SECRETS_CANDIDATES_CAP:
-                return True
-            if _is_comment_line(line):
-                continue
-            for pat, label in regexes:
-                m = pat.search(line)
-                if m is None:
-                    continue
-                candidates.append({
-                    "file": rel,
-                    "line": lineno,
-                    "snippet": _mask_secret_snippet(line.strip())[:120],
-                    "regex_match": label,
-                })
-                break
-    return False
+# Laravel keeps `.env` gitignored by convention; outside a git work tree the
+# recipe cannot tell, so it routes whichever of these exist.
+_DOTENV_UNTRACKED_FALLBACK = (".env", ".env.example")
 
 
 def collect_secrets(
@@ -604,11 +471,9 @@ def collect_secrets(
     warnings: list[str],
 ) -> SectionPayload:
     candidates: list[dict] = []
-    capped = _scan_secrets_in_files(files, _SECRET_REGEXES, candidates)
+    capped = _secrets.scan_candidates(
+        files, _secrets.PHP_PATTERNS, candidates, _read_text_safe, skip_line=_is_comment_line)
     if not capped:
-        # Laravel rarely keeps secrets in yaml — only `config/*.php` files
-        # carry hardcoded credentials. Scan them with credential-prefix only
-        # (no PHP-arrow `=>` form when in plain config arrays).
         config_dir = project_root / "config"
         if config_dir.is_dir():
             project_resolved = project_root.resolve()
@@ -624,33 +489,24 @@ def collect_secrets(
                     continue
                 config_files.append((rel, f.resolve()))
             config_files.sort(key=lambda p: p[0])
-            capped = _scan_secrets_in_files(config_files, _SECRET_CRED_REGEXES, candidates)
+            capped = _secrets.scan_candidates(
+                config_files, _secrets.CREDENTIAL_PATTERNS, candidates, _read_text_safe,
+                skip_line=_is_comment_line)
 
     if capped:
-        warnings.append(
-            f"secrets_candidates_capped: stopped at {_SECRETS_CANDIDATES_CAP} hits "
-            "(real audit needs full grep — bounded for LLM enrichment)"
-        )
+        warnings.append(_secrets.capped_warning())
 
-    env_files: list[str] = []
-    for cand in (".env", ".env.example"):
-        if (project_root / cand).is_file():
-            env_files.append(cand)
     return SectionPayload(
         status="pending_enrichment",
         data={
             "hardcoded_secret_count": len(candidates),
             "candidates": candidates,
         },
-        source_files=env_files,
-        enrichment_hint=(
-            f"Static recipe collected {len(candidates)} candidate hardcoded-secret matches "
-            f"(cap={_SECRETS_CANDIDATES_CAP}). Classify each in `candidates`: is_real_secret "
-            "yes/no, severity (info/medium/critical), sink_kind. Write the classified entries "
-            "to `data.hardcoded_secrets` as {file, line, key, is_real_secret, severity, "
-            "sink_kind, note} without `snippet` or the value, add the file of each real "
-            "secret to `source_files`, and do not add an `items` key. .env files are "
-            "already listed in source_files."
+        source_files=_secrets.dotenv_source_files(project_root, _DOTENV_UNTRACKED_FALLBACK),
+        enrichment_hint=_secrets.enrichment_hint(
+            len(candidates),
+            "`source_files` lists only the `.env*` files git tracks (outside a git work tree: "
+            "`.env` and `.env.example` when present); it is empty when there are none.",
         ),
     )
 

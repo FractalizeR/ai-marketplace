@@ -241,6 +241,7 @@ from recon.recipes._shared import (  # noqa: E402  (re-export)
     is_excluded as _shared_is_excluded,
     to_relative as _shared_to_relative,
 )
+from recon.recipes import _secrets  # noqa: E402
 from recon.recipes.easyadmin_detect import (  # noqa: E402
     collect_easyadmin_crud_controllers,
     detect_easyadmin,
@@ -2156,156 +2157,11 @@ def collect_grep_section(
 # ---------------------------------------------------------------------------
 
 
-# Every pattern captures the secret itself as `value`; a vendor prefix stays
-# outside it so the masked snippet still shows what kind of credential it is.
-_SECRET_CRED_REGEXES = [
-    (re.compile(r"sk_live_(?P<value>[A-Za-z0-9_-]{8,})"), "stripe_live_key"),
-    (re.compile(r"sk_test_(?P<value>[A-Za-z0-9_-]{8,})"), "stripe_test_key"),
-    (re.compile(r"AIza(?P<value>[A-Za-z0-9_-]{20,})"), "google_api_key"),
-    (re.compile(r"AKIA(?P<value>[A-Z0-9]{16})"), "aws_access_key"),
-    (re.compile(r"\bxox[bpoa]-(?P<value>[A-Za-z0-9-]{10,})"), "slack_token"),
-]
-_SECRET_REGEXES = _SECRET_CRED_REGEXES + [
-    (re.compile(
-        r"['\"](?:api_?key|secret|password|token)['\"]\s*=>\s*['\"](?P<value>[^'\"]{8,})['\"]"
-    ), "key_value_pair"),
-]
-# YAML scanner uses only credential-prefix patterns; the PHP-arrow `=>` form
-# does not occur in yaml. Adding a yaml-style `key: value` pattern would flag
-# `secret: '%env(...)%'` and `password_hashers: auto`, so we keep it focused
-# on hard tokens — yaml-resident weak/key_value entries surface via worker
-# checklists, not the static recipe.
-_SECRET_REGEXES_YAML = _SECRET_CRED_REGEXES
-_SECRETS_CANDIDATES_CAP = 50
-
-
-# Snippet masking. A candidate line reaches the recon agent, whose job is to
-# tell a real secret from a placeholder — so values that carry that signal
-# stay visible, and every credential-shaped value on the line is masked:
-#   masked    — vendor-key tails (a known vendor prefix such as `sk_live_`
-#               is kept in front of any masked value); whole URL userinfo
-#               (`scheme://<redacted:N>@host`, token-only and `KEY:DOMAIN`
-#               forms included); the value after a secret-like key (`=>`, `:`,
-#               `=`), the argument of a `->set*Password|Secret|Token|Key(…)`
-#               call, and any other quoted literal of ≥ 20 token characters
-#               mixing letters and digits.
-#   visible   — `%env(...)%` / `%param%`, empty values, obvious placeholders
-#               (whole value: `changeme`, `secret`, `xxx`, `<…>`, `***`, `your_…`, …),
-#               values of lookalike keys (`password_parameter`, `csrf_token_id`) and
-#               unquoted code (`$var`, calls, `Class::CONST`, CONSTANT, literals).
-# The key must END in a secret word: `password_parameter`, `csrf_token_id`,
-# `token_provider`, `*_path`, `*_route`, `*_name` … name something else.
-_SNIPPET_KEY_RE = re.compile(
-    r"(?i)(?<![\w-])(?P<qk>['\"]?)(?P<key>[\w.-]*?"
-    r"(?:api_?key|secret(?:_?key)?|access_?key|auth_?key|signing_?key|encryption_?key"
-    r"|private_?key|password|passphrase|passwd|pwd|token|dsn|credentials?))"
-    r"(?P=qk)(?P<sep>\s*(?:=>|:|=)\s*)"
-    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;)\]}{]+)"
-)
-# Exact key names that end in a secret word but are Symfony option names whose
-# values are ids / service references, not credentials.
-_SNIPPET_LOOKALIKE_KEYS = frozenset({"access_token", "csrf_token"})
-_SNIPPET_SETTER_RE = re.compile(
-    r"(?i)->set\w*(?:password|secret|token|key|credential)\w*\(\s*(?P<value>\"[^\"]*\"|'[^']*')"
-)
-_SNIPPET_LONG_LITERAL_RE = re.compile(r"(?P<q>['\"])(?P<inner>[A-Za-z0-9+/_=.\-]{20,})(?P=q)")
-_SNIPPET_USERINFO_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://(?P<userinfo>[^@/\s'\"]+)@")
-# Whole-value placeholders (after stripping non-alphanumeric decoration such as
-# quotes, dashes, brackets). Letters only, so `todo-set-real-one-2024` or
-# `example9f8e` are NOT placeholders and get masked.
-_SNIPPET_PLACEHOLDER_RE = re.compile(
-    r"(?i)(?:change[-_ ]?me(?:[-_ ][a-z]+){0,3}|secret|password|passwd|x{3,}|todo|tbd|dummy"
-    r"|example|placeholder|null|none|true|false|your[-_][a-z_-]{1,24})"
-)
-_SNIPPET_DECORATED_PLACEHOLDER_RE = re.compile(r"\*+|<[^<>]*>|~|\.{3}")
-# Kept in front of a masked span: it names the credential type for the classifier.
-_SNIPPET_VENDOR_PREFIX_RE = re.compile(r"sk_live_|sk_test_|AIza|AKIA|xox[bpoa]-|ghp_|gho_|github_pat_|glpat-|SG\.")
-_SNIPPET_CODE_RE = re.compile(r"^(?:\$|[\w\\]+\s*\(|[\w\\]+::|[A-Z_][A-Z0-9_]*$|\d+$)|->|\(")
-
-
-def _snippet_value_visible(value: str, *, quoted: bool) -> bool:
-    inner = value.strip()
-    if not inner or re.fullmatch(r"%(?:env\([^)]*\)|[\w.\-]+)%", inner):
-        return True
-    if _SNIPPET_DECORATED_PLACEHOLDER_RE.fullmatch(inner):
-        return True
-    core = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", inner)
-    if core and _SNIPPET_PLACEHOLDER_RE.fullmatch(core):
-        return True
-    return not quoted and bool(_SNIPPET_CODE_RE.search(inner))
-
-
-def _mask_secret_snippet(line: str) -> str:
-    spans: list[tuple[int, int]] = []
-
-    def add_value(m: re.Match, group: str = "value") -> None:
-        start, end = m.span(group)
-        value = line[start:end]
-        if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0]:
-            start, end, quoted = start + 1, end - 1, True
-        else:
-            quoted = False
-        if not _snippet_value_visible(line[start:end], quoted=quoted):
-            spans.append((start, end))
-
-    for pat, _ in _SECRET_CRED_REGEXES:
-        spans.extend(m.span("value") for m in pat.finditer(line))
-    for m in _SNIPPET_USERINFO_RE.finditer(line):
-        if "%" not in m.group("userinfo"):
-            spans.append(m.span("userinfo"))
-    for m in _SNIPPET_KEY_RE.finditer(line):
-        if m.group("key").lower() not in _SNIPPET_LOOKALIKE_KEYS:
-            add_value(m)
-    for m in _SNIPPET_SETTER_RE.finditer(line):
-        add_value(m)
-    for m in _SNIPPET_LONG_LITERAL_RE.finditer(line):
-        inner = m.group("inner")
-        if re.search(r"\d", inner) and re.search(r"[A-Za-z]", inner):
-            add_value(m, "inner")
-
-    merged: list[list[int]] = []
-    for start, end in sorted(spans):
-        prefix = _SNIPPET_VENDOR_PREFIX_RE.match(line, start)
-        if prefix and prefix.end() < end:
-            start = prefix.end()
-        if merged and start <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], end)
-        else:
-            merged.append([start, end])
-    out = line
-    for start, end in reversed(merged):
-        out = f"{out[:start]}<redacted:{end - start}>{out[end:]}"
-    return out
-
-
-def _scan_secrets_in_files(
-    files: list[tuple[str, Path]],
-    regexes: list[tuple[re.Pattern[str], str]],
-    candidates: list[dict],
-) -> bool:
-    """Append candidate hits in-place; return True if cap was hit."""
-    for rel, abs_path in files:
-        if len(candidates) >= _SECRETS_CANDIDATES_CAP:
-            return True
-        text = _read_text_safe(abs_path)
-        if text is None:
-            continue
-        for lineno, line in enumerate(text.splitlines(), start=1):
-            if len(candidates) >= _SECRETS_CANDIDATES_CAP:
-                return True
-            for pat, label in regexes:
-                m = pat.search(line)
-                if m is None:
-                    continue
-                snippet = _mask_secret_snippet(line.strip())[:120]
-                candidates.append({
-                    "file": rel,
-                    "line": lineno,
-                    "snippet": snippet,
-                    "regex_match": label,
-                })
-                break
-    return False
+# YAML config is scanned for vendor-key prefixes only: a `key: value` pattern
+# would flag `secret: '%env(...)%'` and `password_hashers: auto`.
+_SECRET_PATTERNS_YAML = _secrets.CREDENTIAL_PATTERNS
+# Outside a git work tree the recipe cannot tell whether `.env` is committed.
+_DOTENV_UNTRACKED_FALLBACK = (".env",)
 
 
 def collect_secrets(
@@ -2316,27 +2172,22 @@ def collect_secrets(
     security: "Optional[_SecurityConfig]" = None,
 ) -> SectionPayload:
     candidates: list[dict] = []
-    capped = _scan_secrets_in_files(files, _SECRET_REGEXES, candidates)
+    capped = _secrets.scan_candidates(files, _secrets.PHP_PATTERNS, candidates, _read_text_safe)
     if not capped:
         for rel, abs_path in _list_config_files(project_root):
-            regexes = _SECRET_REGEXES if rel.endswith(".php") else _SECRET_REGEXES_YAML
-            if _scan_secrets_in_files([(rel, abs_path)], regexes, candidates):
+            patterns = _secrets.PHP_PATTERNS if rel.endswith(".php") else _SECRET_PATTERNS_YAML
+            if _secrets.scan_candidates([(rel, abs_path)], patterns, candidates, _read_text_safe):
                 capped = True
                 break
     if capped:
-        warnings.append(
-            f"secrets_candidates_capped: stopped at {_SECRETS_CANDIDATES_CAP} hits "
-            "(real audit needs full grep — bounded for LLM enrichment)"
-        )
+        warnings.append(_secrets.capped_warning())
 
-    # app_secret_in_repo / dotenv_committed.
-    env_file = project_root / ".env"
+    dotenv_files = _secrets.dotenv_source_files(project_root, _DOTENV_UNTRACKED_FALLBACK)
+    dotenv_committed = ".env" in dotenv_files
     app_secret_in_repo = False
-    dotenv_committed = env_file.is_file()
-    if env_file.is_file():
-        text = _read_text_safe(env_file) or ""
-        if re.search(r"^APP_SECRET=.+", text, re.M):
-            app_secret_in_repo = True
+    if dotenv_committed:
+        text = _read_text_safe(project_root / ".env") or ""
+        app_secret_in_repo = bool(re.search(r"^APP_SECRET=.+", text, re.M))
 
     if security is None:
         security = _resolve_security(project_root, None, warnings)
@@ -2351,20 +2202,13 @@ def collect_secrets(
     }
     return SectionPayload(
         status="pending_enrichment",
-        enrichment_hint=(
-            f"Static recipe collected {len(candidates)} candidate hardcoded-secret matches "
-            f"(cap={_SECRETS_CANDIDATES_CAP}). Classify each in `candidates`: "
-            "is_real_secret yes/no, severity (info/medium/critical), sink_kind. "
-            "Credential values in `snippet` are masked as `<redacted:N>` (N = length); "
-            "Read the file at `line` when classifying needs the value itself. "
-            "Write the classified entries to `data.hardcoded_secrets` as {file, line, key, "
-            "is_real_secret, severity, sink_kind, note} without `snippet` or the value, add "
-            "the file of each real secret to `source_files`, and do not add an `items` key. "
-            "The committed .env and the security config files are already listed in "
-            "source_files."
+        enrichment_hint=_secrets.enrichment_hint(
+            len(candidates),
+            "`source_files` already lists the `.env*` files git tracks (outside a git work "
+            "tree: `.env` when present) and the security config files.",
         ),
         data=data,
-        source_files=[*([".env"] if dotenv_committed else []), *security.resolution.evidence],
+        source_files=[*dotenv_files, *security.resolution.evidence],
     )
 
 

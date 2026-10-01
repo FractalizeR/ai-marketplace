@@ -169,74 +169,6 @@ class TreeViews(unittest.TestCase):
         self.assertEqual(sf.twig_view_from_tree(_tree("flex", "twig")), sf.TwigView("name"))
 
 
-class SecretSnippetMasking(unittest.TestCase):
-    def test_credentials_masked_prefix_and_length_kept(self):
-        cases = {
-            "'password' => 'Pr0dDbPassw0rd'": "'password' => '<redacted:14>'",
-            "stripe: sk_live_ABCDEFGHIJKLMNOPQRSTUVWX": "stripe: sk_live_<redacted:24>",
-            "aws: AKIAABCDEFGHIJKLMNOP": "aws: AKIA<redacted:16>",
-            "slack: xoxb-1234567890abc": "slack: xoxb-<redacted:13>",
-            "password: hunter2xyz": "password: <redacted:10>",
-            "'secret_key' => 'aB3dEf6hIj9kLm2nOp5q'": "'secret_key' => '<redacted:20>'",
-        }
-        for line, expected in cases.items():
-            with self.subTest(line=line):
-                self.assertEqual(sf._mask_secret_snippet(line), expected)
-
-    def test_every_credential_on_the_line_masked(self):
-        self.assertEqual(
-            sf._mask_secret_snippet("->setPassword('super-secret-pw')->setToken('sk_live_abcdefghij1234')"),
-            "->setPassword('<redacted:15>')->setToken('sk_live_<redacted:14>')",
-        )
-
-    def test_dsn_userinfo_masked_whole(self):
-        cases = {
-            "dsn: 'redis://:pw123456@cache'": "dsn: '<redacted:23>'",
-            "notifier: 'slack://xoxb-123456789012-abcdef@default'": "notifier: 'slack://xoxb-<redacted:19>@default'",
-            "'mailgun+api://key-abc123:example.com@default'": "'mailgun+api://<redacted:22>@default'",
-        }
-        for line, expected in cases.items():
-            with self.subTest(line=line):
-                self.assertEqual(sf._mask_secret_snippet(line), expected)
-
-    def test_lookalike_keys_keep_their_values(self):
-        line = ("'password_parameter' => '_password', 'csrf_token_id' => 'authenticate', "
-                "'token_provider' => 'app.token_provider', 'password_path' => '/reset/confirm'")
-        self.assertEqual(sf._mask_secret_snippet(line), line)
-        for line in (
-            "access_token: { token_handler: App\\Security\\Handler }",
-            "'access_token' => 'app.access_token_handler'",
-            "csrf_token: authenticate_form",
-        ):
-            with self.subTest(line=line):
-                self.assertEqual(sf._mask_secret_snippet(line), line)
-
-    def test_placeholder_must_be_the_whole_value(self):
-        self.assertEqual(sf._mask_secret_snippet("'password' => 'todo-set-real-one-2024'"),
-                         "'password' => '<redacted:22>'")
-        self.assertEqual(sf._mask_secret_snippet("'secret' => 'example9f8e7d6c'"),
-                         "'secret' => '<redacted:15>'")
-        for line in ("'password' => 'todo'", "'password' => '-- changeme --'", "'token' => '...'"):
-            with self.subTest(line=line):
-                self.assertEqual(sf._mask_secret_snippet(line), line)
-
-    def test_classifier_signals_stay_visible(self):
-        for line in (
-            "'password' => '%env(DATABASE_PASSWORD)%',",
-            "'secret' => '%kernel.secret%',",
-            "'api_key' => 'changeme-in-prod'",
-            "'password' => 'xxxxxxxxxx'",
-            "'token' => '<your-token-here>'",
-            "'secret' => $this->params->get('app.secret'),",
-            "'token' => SomeClass::TOKEN",
-            "->setApiKey(getenv('KEY'))",
-            "'dsn' => '%env(DATABASE_URL)%'",
-            "$container->extension('doctrine', ['dbal' => ['url' => '%env(DATABASE_URL)%']]);",
-        ):
-            with self.subTest(line=line):
-                self.assertEqual(sf._mask_secret_snippet(line), line)
-
-
 class CanonicalFirewallRendering(unittest.TestCase):
     def test_list_values_render_bare_or_bracketed(self):
         tree = {"access_control": [
@@ -356,11 +288,11 @@ class FlexFixtureNoConsole(_ReconRun):
     def test_no_secret_literals(self):
         self.assert_no_secret_literals()
 
-    def test_yaml_vendor_key_candidate_keeps_prefix_and_length(self):
+    def test_yaml_vendor_key_candidate_names_the_key_only(self):
         cands = _section(self.text, "secrets")["data"]["candidates"]
         hit = next(c for c in cands if c["regex_match"] == "stripe_live_key")
-        self.assertEqual(hit["file"], "config/services.yaml")
-        self.assertIn("sk_live_<redacted:26>", hit["snippet"])
+        self.assertEqual(hit, {"file": "config/services.yaml", "line": 5,
+                               "key": "app.payment_key", "regex_match": "stripe_live_key"})
 
     def test_validates_with_sanity(self):
         self.assert_validates()
@@ -440,7 +372,7 @@ class PhpConfigNoConsole(_ReconRun):
     def test_secrets_routes_the_security_evidence_without_a_missing_dotenv(self):
         self.assertEqual(_section(self.text, "secrets")["source_files"], PHP_EVIDENCE)
 
-    def test_secrets_routes_dotenv_when_the_file_exists(self):
+    def test_secrets_routes_an_existing_dotenv_outside_a_git_work_tree(self):
         with tempfile.TemporaryDirectory() as td:
             project = Path(td) / "proj"
             shutil.copytree(FIX_PHP, project)
@@ -451,11 +383,11 @@ class PhpConfigNoConsole(_ReconRun):
             secrets = _section((review_root / "CONTEXT.md").read_text(encoding="utf-8"), "secrets")
         self.assertEqual(secrets["source_files"], [".env", *PHP_EVIDENCE])
 
-    def test_php_config_credential_is_a_masked_candidate(self):
+    def test_php_config_credential_is_a_candidate_without_value(self):
         cands = _section(self.text, "secrets")["data"]["candidates"]
         hit = next(c for c in cands if c["file"] == "config/packages/doctrine.php")
-        self.assertEqual(hit["regex_match"], "key_value_pair")
-        self.assertIn("'password' => '<redacted:24>'", hit["snippet"])
+        self.assertEqual(hit, {"file": "config/packages/doctrine.php", "line": 7,
+                               "key": "password", "regex_match": "key_value_pair"})
         self.assert_no_secret_literals()
 
     def test_validates_with_sanity(self):

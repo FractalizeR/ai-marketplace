@@ -1893,7 +1893,8 @@ class VendorEntryFixtureRecon(unittest.TestCase):
         error = items["framework.error_controller"]
         self.assertEqual((error["kind"], error["package"]), ("error_handler", "acme/error-bundle"))
         fm, _ = _read_context(self.runs["console"][0])
-        self.assertEqual(fm["warnings"], [])
+        # A copy outside a git work tree (archive, sdist) adds git_rev_unavailable.
+        self.assertEqual([w for w in fm["warnings"] if not w.startswith("git_rev_unavailable:")], [])
 
     def test_console_authenticators(self):
         payload = self._payload("console", "recon_bags.stack.symfony.authenticators")

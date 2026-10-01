@@ -110,8 +110,8 @@ For each section:
 
 **5.2.** If needed, make a **narrow** code query by concrete `file:line` from candidates:
 
-- `Read <file>` with `offset`/`limit` around the indicated line — to see snippet context.
-- `Grep` with concrete `path` (one directory or one file) — for clarification if the snippet is insufficient.
+- `Read <file>` with `offset`/`limit` around the indicated line — candidates carry no snippet, so this is how you see the line. Never copy a value you read there.
+- `Grep` with concrete `path` (one directory or one file) — for clarification if the line is insufficient.
 
 Do not grep across the whole project, do not read a file in full — **except** a file listed in `data.evidence_files`: Read it in full, capped at 400 lines; past the cap, Read with `offset`/`limit` centered on the config's top-level key (e.g. `security:`, `framework:`).
 
@@ -127,7 +127,7 @@ Do not grep across the whole project, do not read a file in full — **except** 
 
 **5.4. Idempotency.** If the agent is re-run on an already-processed file — Edit will fail with `old_string not found` (marker already `done`). This is normal; skip the section and continue.
 
-**5.5. If data is insufficient.** For a section built from `data.candidates` (snippets ambiguous, file unavailable, regex match clearly false) — write `status: unknown` + `reason: "<short explanation>"`. Better unknown than hallucination. Still flip the marker to `done`.
+**5.5. If data is insufficient.** For a section built from `data.candidates` (line ambiguous, file unavailable, regex match clearly false) — write `status: unknown` + `reason: "<short explanation>"`. Better unknown than hallucination. Still flip the marker to `done`.
 
 For a section built from `data.evidence_files` — typically `auth_layer`, left pending (with only `enrichment_hint`, `data.evidence_files` and `source_files`, no `reason`) because the console did not run, failed, cannot print config as JSON (Symfony < 6.3) or gave a tree that misses what the files declare; the cause is the `config_uninterpreted: security: <no_console|console_failed|console_unsupported|tree_mismatch|env_mismatch>` reason on the `firewalls` bag (`recon_bags.stack.symfony`) — Read the evidence files (5.2 allows it) and fill `data:` with the schema keys when the files state them (`status: ok`). If you cannot interpret them — do NOT write `status: unknown`. Write `status: partial`, `reason: "<why>"`, `data:` with every schema key present (unknown values as the string `unknown`, `mfa: false`), and keep `source_files` — they route the config files to the workers. Reserve `status: unknown` for this section only when the evidence files, once read, turn out to hold no such config at all — that is "no evidence found", not "found but not understood".
 
@@ -160,7 +160,7 @@ And the Edit-fixable warnings:
 
 One attempt for these warnings: if one is still there after the re-run, leave it and go to step 8.
 
-Every other sanity warning is **not yours to fix** and never a reason to fail: coverage gaps (`declared X of Y filesystem matches`), `sanity[entry_files]: …` (entry items without a source file, routes handled by service ids), `sanity[extractor]: … extractor_failed: …`, `sanity[config]: … not interpreted — config_uninterpreted: …`, a list section left in `pending_enrichment`. No Edit creates the missing files or re-runs the extractor. The orchestrator records these gaps in `recon_gaps.json` and routes their files to a worker: the focused wave that already carries a file, else the WGAP follow-up wave.
+Every other sanity warning is **not yours to fix** and never a reason to fail: coverage gaps (`declared X of Y filesystem matches`), `sanity[entry_files]: …` (entry items without a source file, entry items (routes or authenticators) handled by service ids), `sanity[extractor]: … extractor_failed: …`, `sanity[config]: … not interpreted — config_uninterpreted: …`, a list section left in `pending_enrichment`. No Edit creates the missing files or re-runs the extractor. The orchestrator records these gaps in `recon_gaps.json` and routes their files to a worker: the focused wave that already carries a file, else the WGAP follow-up wave.
 
 After each Edit — re-run step 6. **Maximum 3 fix loop attempts** for `ERROR:` lines.
 
@@ -192,15 +192,15 @@ The utility emitted:
 
 ```yaml
 status: pending_enrichment
-enrichment_hint: "Static recipe collected 1 candidate hardcoded-secret matches (cap=50). Classify each in `candidates`: is_real_secret yes/no, severity (info/medium/critical), sink_kind. Credential values in `snippet` are masked as `<redacted:N>` (N = length); Read the file at `line` when classifying needs the value itself. Write the classified entries to `data.hardcoded_secrets` as {file, line, key, is_real_secret, severity, sink_kind, note} without `snippet` or the value, add the file of each real secret to `source_files`, and do not add an `items` key. The committed .env and the security config files are already listed in source_files."
+enrichment_hint: "Static recipe collected 1 candidate hardcoded-secret matches (cap=50). Each candidate carries only `file`, `line`, `key` and the detector name `regex_match` (`key` is null when the line does not name the value directly), no snippet and no value: Read the file at `line` to classify it, and never copy the value or a fragment of it; a line can hold more than one secret, each recorded by its own key. Classify each in `candidates`: is_real_secret yes/no, severity (info/medium/critical), sink_kind. Write the classified entries to `data.hardcoded_secrets` as {file, line, key, is_real_secret, severity, sink_kind, note} without `snippet` or the value, add the file of each real secret to `source_files`, and do not add an `items` key. `source_files` already lists the `.env*` files git tracks (outside a git work tree: `.env` when present) and the security config files."
 data:
   app_secret_in_repo: false
   hardcoded_secret_count: 1
   candidates:
     - file: config/packages/acme_payment.yaml
       line: 4
-      snippet: "api_key: '<redacted:32>'"
-      regex_match: key_value_pair
+      key: api_key
+      regex_match: stripe_live_key
   password_hasher: auto
   dotenv_committed: true
 source_files:
@@ -209,7 +209,7 @@ source_files:
 ```
 ````
 
-You do a Read around `config/packages/acme_payment.yaml:4` — the key holds a 32-character literal, not an `%env(...)%` reference: a real secret. Edit:
+You do a Read around `config/packages/acme_payment.yaml:4` — `api_key` holds a literal live Stripe key, not an `%env(...)%` reference: a real secret. You write down only that, never the value. Edit:
 
 - `old_string`: from the line `<!-- enrichment_marker: secrets__pending__20e8cdb5 -->` to the closing ```` ``` ```` of the block (inclusive).
 - `new_string`:
@@ -229,7 +229,7 @@ data:
       is_real_secret: true
       severity: critical
       sink_kind: hardcoded_secret
-      note: "literal API key in bundle config instead of %env()%"
+      note: "literal live Stripe key in bundle config instead of %env()%"
   password_hasher: auto
   dotenv_committed: true
 source_files:

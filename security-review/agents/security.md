@@ -239,7 +239,7 @@ Make a **sincere attempt** to extract the symbol via Read+pattern matching befor
    - strip leading/trailing whitespace on each line
    - collapse multiple spaces into one
    - rename local variable names (`$a`, `$b`, `$request`) to the template `$var_<N>` (ordinal replacement top-down: first unique → `$var_1`, second → `$var_2`, repeats keep their number)
-   - keep string literals shorter than 40 characters as-is; replace literals longer than 40 characters with `<STR>`
+   - first replace every secret value (see the rule under REQUIRED OUTPUT FORMAT) with `<redacted>`; then keep string literals shorter than 40 characters as-is and replace literals longer than 40 characters with `<STR>`
 3. Output in YAML literal block scalar (with `|` and indent).
 
 This gives deterministic content for hashing, resilient to cosmetic differences.
@@ -247,6 +247,8 @@ This gives deterministic content for hashing, resilient to cosmetic differences.
 ## REQUIRED OUTPUT FORMAT
 
 Save the results to the file `<review_root>/waves/<slice_id>.md` (slice_id — from the prompt). **The `<review_root>/waves/` folder is already created by the orchestrator** (together with `<review_root>/` and `.gitignore`); a Write to the absolute file path is enough — Write will create intermediate directories if needed.
+
+**Never write a secret value into the wave file.** A password, token, API key, private or signing key, or the userinfo of a DSN is replaced by `<redacted>` wherever it would appear — `sink_snippet`, `Description`, `Exploitation scenario`, payload examples, any field. Keep the key or variable name: `'password' => '<redacted>'`, `redis://<redacted>@cache:6379`. Write exactly `<redacted>`, never a length, prefix or partial value, so every worker produces the same `sink_snippet`.
 
 **The very first line of the file, before anything else (no blank line, no preamble) — exactly:**
 
