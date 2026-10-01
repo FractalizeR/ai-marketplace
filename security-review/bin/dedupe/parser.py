@@ -6,6 +6,7 @@ security review workers.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import warnings
 from pathlib import Path
@@ -514,8 +515,43 @@ def _parse_hardening_block(
     return hn
 
 
-def parse_wave(path: Path) -> ParsedWave:
+# Location and classification fields: never rewritten by secret redaction.
+_IDENTITY_FIELDS = frozenset({
+    "sink_file", "sink_line", "sink_kind", "root_cause_family", "enclosing_symbol",
+    "severity", "confidence", "condition_keys", "flags", "source_file", "slice_id",
+})
+
+
+def _redact_record(record, known) -> int:
+    parsed = raw = 0
+    for f in dataclasses.fields(record):
+        if f.name in _IDENTITY_FIELDS:
+            continue
+        value = getattr(record, f.name)
+        if isinstance(value, str):
+            value, n = known.redact(value)
+        elif isinstance(value, list) and all(isinstance(v, str) for v in value):
+            value, n = known.redact_obj(value)
+        else:
+            continue
+        if n:
+            setattr(record, f.name, value)
+            if f.name == "raw_body":
+                raw = n
+            else:
+                parsed += n
+    # `raw_body` repeats the parsed fields; it counts only when nothing else did.
+    return parsed or raw
+
+
+def parse_wave(path: Path, known=None) -> ParsedWave:
     """Parse one wave file into its three verdict buckets.
+
+    With `known` (a `secret_values.KnownSecrets`), every text field outside
+    `_IDENTITY_FIELDS` is redacted before anything reads the record, so the
+    `sink_hash` property, the report and findings.json all see `<redacted>`;
+    `ParsedWave.redacted` counts the replacements. The wave file is not
+    rewritten.
 
     Dispatches on `_detect_wave_format`:
       - no marker -> legacy path: `_split_findings_blocks` (Vulnerability
@@ -542,7 +578,7 @@ def parse_wave(path: Path) -> ParsedWave:
             _parse_finding_block(header, body, source_file=path.name, slice_id=slice_id)
             for header, body in _split_findings_blocks(text)
         ]
-        return ParsedWave(findings=findings)
+        return _redacted(ParsedWave(findings=findings), known)
 
     if version != WAVE_FORMAT_VERSION:
         raise WaveFormatError(
@@ -569,7 +605,16 @@ def parse_wave(path: Path) -> ParsedWave:
                 _parse_hardening_block(header, body, source_file=path.name, slice_id=slice_id)
             )
 
-    return ParsedWave(findings=findings, needs_validation=needs_validation, hardening=hardening)
+    return _redacted(
+        ParsedWave(findings=findings, needs_validation=needs_validation, hardening=hardening), known
+    )
+
+
+def _redacted(wave: ParsedWave, known) -> ParsedWave:
+    if known is not None:
+        for record in (*wave.findings, *wave.needs_validation, *wave.hardening):
+            wave.redacted += _redact_record(record, known)
+    return wave
 
 
 def parse_findings_file(path: Path) -> list[Finding]:

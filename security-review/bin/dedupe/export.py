@@ -40,12 +40,24 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .models import Finding, HardeningNote, MergedFinding, NeedsValidation
+
+if TYPE_CHECKING:
+    from secret_values import KnownSecrets
 
 SCHEMA_VERSION = 1
 
 FINDINGS_JSON_NAME = "findings.json"
+
+# Fields a consumer joins or filters on; redaction never rewrites them.
+IDENTITY_KEYS = frozenset({
+    "verdict", "sink_hash", "primary_sink_hash", "matched_to", "is_primary",
+    "review_bucket", "sink_file", "sink_line", "sink_kind", "root_cause_family",
+    "enclosing_symbol", "severity", "confidence", "condition_keys", "source_file",
+    "slice_id", "flags",
+})
 
 
 def _confirmed_entry(
@@ -141,8 +153,12 @@ def build_findings_export(
     unmatched_needs_validation: list[NeedsValidation],
     unmatched_hardening: list[HardeningNote],
     run_info=None,
+    known: KnownSecrets | None = None,
 ) -> dict:
     """Build the `findings.json` payload as a plain dict (json-serializable).
+
+    `known` redacts every text field outside `IDENTITY_KEYS`; the records are
+    already redacted at parse time, so this only catches text added later.
 
     `merged`/`manual` must already carry `attach_side_records` annotations
     (`.needs_validation`/`.hardening`) — this function only reads them, it
@@ -186,6 +202,8 @@ def build_findings_export(
     payload["confirmed"] = confirmed
     payload["needs_validation"] = needs_validation
     payload["hardening"] = hardening
+    if known is not None:
+        payload, _ = known.redact_obj(payload, IDENTITY_KEYS)
     return payload
 
 
@@ -196,13 +214,15 @@ def write_findings_json(
     unmatched_needs_validation: list[NeedsValidation],
     unmatched_hardening: list[HardeningNote],
     run_info=None,
+    known: KnownSecrets | None = None,
 ) -> Path:
     """Write the public contract to `<review_root>/findings.json` and return
     its path. Overwrites unconditionally, same idempotency convention as
     `recon_inventory.py`/`dedupe_findings.py`'s other outputs (CLAUDE.md:
     "Idempotency in recon and dedup" — no append-only side effects)."""
     payload = build_findings_export(
-        merged, manual, unmatched_needs_validation, unmatched_hardening, run_info=run_info
+        merged, manual, unmatched_needs_validation, unmatched_hardening,
+        run_info=run_info, known=known,
     )
     out_path = Path(review_root) / FINDINGS_JSON_NAME
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

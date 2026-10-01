@@ -42,6 +42,7 @@ from dedupe.parser import parse_wave  # noqa: E402
 from dedupe.pipeline import attach_side_records, dedupe  # noqa: E402
 from dedupe.renderer import _write_reflowed, render_report, write_split_report  # noqa: E402
 import run_info  # noqa: E402
+import secret_values  # noqa: E402
 import validate_context as _vc  # noqa: E402
 from dedupe.state import (  # noqa: E402
     VerdictsInError,
@@ -367,8 +368,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Project root that --verdicts-in evidence paths (refute_file) are "
-        "resolved against. Default: cwd. In a composite repo (project root != "
-        "cwd) always pass it, or remembered rejections stop rendering.",
+        "resolved against, and whose .env* files and recon secret candidates "
+        "supply the secret values redacted from the output (sink_hash is taken "
+        "over the redacted snippet). Default: cwd. In a composite repo (project "
+        "root != cwd) always pass it, or remembered rejections stop rendering "
+        "and copied secret values keep their raw-snippet hash.",
     )
     parser.add_argument(
         "--waves-plan",
@@ -448,6 +452,12 @@ def main(argv: list[str] | None = None) -> int:
     # Snapshot from wave planning, never re-derived here: dedupe is re-run after
     # triage from whatever tree the user has, which must not re-attribute the run.
     run = run_info.load(review_root / run_info.RUN_INFO_NAME) or run_info.RunInfo()
+    # Values of the audited project's secrets, so that every copy a worker made
+    # renders as `<redacted>` and hashes like a compliant worker's snippet.
+    # Without the right --project-root only the credential patterns apply.
+    known = secret_values.known_secret_values(
+        args.project_root, context_md=review_root / "CONTEXT.md",
+    )
 
     if not paths:
         # ZERO-INPUT PASS (Codex #9): all waves failed → no findings files, but
@@ -466,11 +476,12 @@ def main(argv: list[str] | None = None) -> int:
             coverage_gaps=coverage_gaps,
             incomplete=True,
             run_info=run,
+            known=known,
         )
         # findings.json is the public contract (P2.4) — write it every run,
         # empty payload included, so a consumer never has to guess whether a
         # stale file from a previous run is still current.
-        write_findings_json(review_root, [], [], [], [], run_info=run)
+        write_findings_json(review_root, [], [], [], [], run_info=run, known=known)
         print(
             f"Wrote {args.output} (INCOMPLETE: no input findings; "
             f"{len(dispatch_gap_lines)} dispatch gap(s))"
@@ -480,8 +491,10 @@ def main(argv: list[str] | None = None) -> int:
     all_findings = []
     all_needs_validation = []
     all_hardening = []
+    redacted_values = 0
     for p in paths:
-        wave = parse_wave(p)
+        wave = parse_wave(p, known)
+        redacted_values += wave.redacted
         all_findings.extend(wave.findings)
         all_needs_validation.extend(wave.needs_validation)
         all_hardening.extend(wave.hardening)
@@ -543,13 +556,16 @@ def main(argv: list[str] | None = None) -> int:
                 unmatched_hardening=side_records.unmatched_hardening,
                 resolutions=render_resolutions,
                 run_info=run,
+                redacted_values=redacted_values,
             ),
+            known,
         )
         write_findings_json(
             review_root, merged, manual,
             side_records.unmatched_needs_validation,
             side_records.unmatched_hardening,
             run_info=run,
+            known=known,
         )
         if state_usable:
             save_state(review_root, resolutions=new_resolutions)
@@ -574,12 +590,15 @@ def main(argv: list[str] | None = None) -> int:
         unmatched_hardening=side_records.unmatched_hardening,
         resolutions=render_resolutions,
         run_info=run,
+        known=known,
+        redacted_values=redacted_values,
     )
     write_findings_json(
         review_root, merged, manual,
         side_records.unmatched_needs_validation,
         side_records.unmatched_hardening,
         run_info=run,
+        known=known,
     )
     if state_usable:
         save_state(review_root, resolutions=new_resolutions)

@@ -47,6 +47,10 @@ def _sink_hash_from_snippet(snippet: str) -> str:
     """sha256(normalized snippet)[:8] — the single sink-identity computation
     shared by `Finding`, `NeedsValidation` and `HardeningNote`.
 
+    The snippet is the one `parse_wave` already redacted, so a worker that
+    wrote `<redacted>` and one that copied the value get the same hash —
+    provided dedupe knew the value (it reads it under `--project-root`).
+
     `sink_hash` is a `@property` on all three, never a stored field: a field
     would be a second source of truth for identity (E6 probe finding).
     """
@@ -511,6 +515,8 @@ class ParsedWave:
     findings: list[Finding] = field(default_factory=list)
     needs_validation: list[NeedsValidation] = field(default_factory=list)
     hardening: list[HardeningNote] = field(default_factory=list)
+    # Secret-value replacements made in this wave's records at parse time.
+    redacted: int = 0
 
 
 @dataclass
