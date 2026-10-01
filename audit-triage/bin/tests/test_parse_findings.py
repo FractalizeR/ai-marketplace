@@ -87,6 +87,47 @@ class LoadOnRealFindingsJsonTests(unittest.TestCase):
             self.assertEqual(pf.Record.from_dict(r.to_dict()), r)
 
 
+class BucketDiscoveredViaTests(unittest.TestCase):
+    """fr-security-review >= 5.3 exports `discovered_via` on needs_validation
+    and hardening entries too; an older findings.json lacks the key."""
+
+    def test_needs_validation_records_read_it_from_the_real_cli(self):
+        with tempfile.TemporaryDirectory() as td:
+            records = pf.load(fixtures_lib.build_bucket_review_root(Path(td) / "review"))
+        nv = [r for r in records if r.verdict == "needs_validation"]
+        self.assertTrue(nv)
+        self.assertEqual(
+            {r.discovered_via for r in nv}, {"checklist:ssrf.md", "checklist:injection.md"}
+        )
+
+    def test_hardening_record_reads_it_and_an_old_entry_yields_none(self):
+        def hardening(sink_hash, **extra):
+            return {
+                "verdict": "hardening", "sink_hash": sink_hash, "matched_to": None,
+                "sink_file": "src/Example/A.php", "sink_line": 3, "sink_kind": "csrf_missing",
+                "root_cause_family": "authz", "enclosing_symbol": "A::run", "text": "note",
+                "condition_keys": [], "source_file": "W1.md", "slice_id": "W1", "flags": [],
+                **extra,
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            review_root = Path(td)
+            (review_root / "findings.json").write_text(
+                json.dumps({
+                    "schema_version": 1, "confirmed": [], "needs_validation": [],
+                    "hardening": [
+                        hardening("aaaaaaaa", discovered_via="checklist:checklists/core/auth.md"),
+                        hardening("bbbbbbbb"),
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            records = pf.load(review_root)
+        self.assertEqual(
+            [r.discovered_via for r in records], ["checklist:checklists/core/auth.md", None]
+        )
+
+
 class MissingOrMismatchedContractTests(unittest.TestCase):
     """Phase 0.1: missing / wrong-schema findings.json must refuse loudly,
     never fall back to parsing REPORT.md."""

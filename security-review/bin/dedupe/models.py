@@ -91,6 +91,7 @@ def checklist_tail(path: str) -> str | None:
 
 _CHECKLIST_PATH_RE = re.compile(r"checklists/[^\s,]*\.md(?![\w.])", re.IGNORECASE)
 _CHECKLIST_MARKER_RE = re.compile(r"checklist:")
+_CHECKLIST_LAYER_ROOTS = ("core/", "stacks/", "integrations/")
 
 
 def _extract_checklist_path(candidate: str) -> tuple[str, str] | None:
@@ -99,7 +100,8 @@ def _extract_checklist_path(candidate: str) -> tuple[str, str] | None:
     Returns `(path, trailing_text)` -- `trailing_text` is whatever in
     `candidate` comes after the recognized path (e.g. a worker's trailing
     " exploratory" note), left untouched by the caller. `None` when
-    `checklist_tail` finds no "checklists/" marker, or what immediately
+    `checklist_tail` finds no "checklists/" marker and the path does not
+    start at a layer root (`core/`, `stacks/`, `integrations/`), or what immediately
     follows it isn't a clean "....md" (a ".md.bak" suffix fails the
     boundary check, and the path class cannot cross a space/comma) -- free
     text the worker wrote after the real path must never be swallowed into
@@ -107,7 +109,13 @@ def _extract_checklist_path(candidate: str) -> tuple[str, str] | None:
     """
     tail = checklist_tail(candidate)
     if tail is None:
-        return None
+        # Workers often cite a layer path without the `checklists/` root
+        # (`core/auth.md`). Only the three layer roots are restored: a bare
+        # `auth.md` names no layer and is left as authored.
+        bare = candidate.lstrip().removeprefix("./")
+        if not bare.startswith(_CHECKLIST_LAYER_ROOTS):
+            return None
+        tail = "checklists/" + bare
     m = _CHECKLIST_PATH_RE.match(tail)
     if not m:
         return None
@@ -144,7 +152,7 @@ def normalize_discovered_via(value: str) -> str:
 
     Splits on commas first, keeping the separators, and processes each
     segment independently: a `checklist:` token whose path cannot be
-    recognized (no "checklists/" marker, or no valid ".md" ending) is left
+    recognized (no "checklists/" marker or layer root, or no valid ".md" ending) is left
     exactly as authored, never guessed at, and never lets its unrecognized
     text bleed into a neighboring token -- across a comma, a bare word like
     `exploratory`, or another `checklist:` token on the same line.
@@ -284,12 +292,14 @@ SINK_KIND_TO_FAMILY: dict[str, str] = {
     "cors_misconfig": "authz",
     "oauth_state_missing": "authz",
     "oidc_misconfig": "authz",
+    "rate_limit_missing": "authz",
     # Crypto.
     "weak_hash": "crypto",
     "hardcoded_secret": "crypto",
     "weak_random": "crypto",
     "jwks_spoof": "crypto",
     "tls_validation_bypass": "crypto",
+    "timing_unsafe_compare": "crypto",
     # Disclosure.
     "pii_in_logs": "disclosure",
     "stacktrace_exposed": "disclosure",
@@ -460,6 +470,7 @@ class NeedsValidation:
     validation_plan_local: str | None = None
     validation_plan_deployment: str | None = None
     condition_keys: list[str] = field(default_factory=list)
+    discovered_via: str = ""
     flags: list[str] = field(default_factory=list)
     raw_body: str = ""
     source_file: str = ""
@@ -480,6 +491,7 @@ class HardeningNote:
     root_cause_family: str = ""
     text: str = ""
     condition_keys: list[str] = field(default_factory=list)
+    discovered_via: str = ""
     flags: list[str] = field(default_factory=list)
     raw_body: str = ""
     source_file: str = ""

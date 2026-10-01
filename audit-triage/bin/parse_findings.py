@@ -128,6 +128,7 @@ class Record:
     flags: tuple[str, ...] = ()
     source_file: str = ""
     slice_id: str = ""
+    discovered_via: str | None = None
 
     # confirmed-only
     primary_sink_hash: str | None = None
@@ -136,7 +137,6 @@ class Record:
     severity: str | None = None
     confidence: int | None = None
     category: str | None = None
-    discovered_via: str | None = None
 
     # needs_validation / hardening only
     matched_to: str | None = None  # primary_sink_hash of the group it's attached to, or None if standalone
@@ -295,6 +295,7 @@ def _record_from_needs_validation(idx: int, entry: dict, resolutions: dict[str, 
         flags=_tuple_of_str(entry.get("flags")),
         source_file=str(entry.get("source_file", "")),
         slice_id=str(entry.get("slice_id", "")),
+        discovered_via=str(entry.get("discovered_via") or "") or None,
         matched_to=str(entry.get("matched_to") or "") or None,
         claimed_root_cause=str(entry.get("claimed_root_cause") or "") or None,
         blockers=_tuple_of_str(entry.get("blockers")),
@@ -317,6 +318,7 @@ def _record_from_hardening(idx: int, entry: dict, resolutions: dict[str, dict]) 
         flags=_tuple_of_str(entry.get("flags")),
         source_file=str(entry.get("source_file", "")),
         slice_id=str(entry.get("slice_id", "")),
+        discovered_via=str(entry.get("discovered_via") or "") or None,
         matched_to=str(entry.get("matched_to") or "") or None,
         text=str(entry.get("text") or "") or None,
         prior_resolution=resolutions.get(sink_hash),

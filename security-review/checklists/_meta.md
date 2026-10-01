@@ -70,7 +70,7 @@ Each **core** checklist lists the values from the closed `sink_kind` enum that i
 **Non-core files (stacks, addons, integrations) DO NOT declare their own `## Recommended sink_kinds` section** — they refine the applicability of `sink_kind` values declared in the corresponding `core/{theme}.md`. This rule is fixed: a non-core checklist **does not introduce new `sink_kind` values**, but narrows/refines applicability of the core sink_kind. All worker findings are always classified by `sink_kind` from the core enum.
 
 `sink_kind` enum values:
-`dql_concat`, `native_sql_concat`, `unsafe_html_render`, `template_raw`, `ssti`, `unserialize_untrusted`, `command_exec`, `file_include_dynamic`, `path_traversal`, `ldap_injection`, `xpath_injection`, `nosql_injection`, `redirect_open`, `weak_hash`, `hardcoded_secret`, `cors_misconfig`, `missing_authz`, `idor_lookup`, `xxe`, `ssrf`, `mass_assignment`, `csrf_missing`, `decimal_arith`, `race_condition`, `webhook_unverified`, `pii_in_logs`, `stacktrace_exposed`, `type_juggling`, `oauth_state_missing`, `webhook_replay`, `weak_random`, `secret_in_response`, `sensitive_field_unmasked`, `csp_missing`, `csp_unsafe_inline`, `clickjacking_unprotected`, `hsts_missing`, `mime_sniff_unprotected`, `jwks_spoof`, `oidc_misconfig`, `tls_validation_bypass`.
+`dql_concat`, `native_sql_concat`, `unsafe_html_render`, `template_raw`, `ssti`, `unserialize_untrusted`, `command_exec`, `file_include_dynamic`, `path_traversal`, `ldap_injection`, `xpath_injection`, `nosql_injection`, `redirect_open`, `weak_hash`, `hardcoded_secret`, `cors_misconfig`, `missing_authz`, `idor_lookup`, `xxe`, `ssrf`, `mass_assignment`, `csrf_missing`, `decimal_arith`, `race_condition`, `webhook_unverified`, `pii_in_logs`, `stacktrace_exposed`, `type_juggling`, `oauth_state_missing`, `webhook_replay`, `weak_random`, `secret_in_response`, `sensitive_field_unmasked`, `csp_missing`, `csp_unsafe_inline`, `clickjacking_unprotected`, `hsts_missing`, `mime_sniff_unprotected`, `jwks_spoof`, `oidc_misconfig`, `tls_validation_bypass`, `rate_limit_missing`, `timing_unsafe_compare`.
 
 ### Note on `dql_concat` (overloaded name)
 
@@ -114,6 +114,7 @@ A worker finding is not only "reportable" or "silently dropped" — three verdic
 | `weak_hash`, `hardcoded_secret` | `crypto` |
 | `cors_misconfig` | `authz` |
 | `missing_authz`, `idor_lookup`, `mass_assignment` | `authz` |
+| `rate_limit_missing` | `authz` |
 | `xxe`, `ssrf` | `ssrf` |
 | `csrf_missing` | `authz` |
 | `decimal_arith`, `race_condition`, `type_juggling` | `business_logic` |
@@ -121,6 +122,7 @@ A worker finding is not only "reportable" or "silently dropped" — three verdic
 | `pii_in_logs`, `stacktrace_exposed`, `secret_in_response`, `sensitive_field_unmasked` | `disclosure` |
 | `oauth_state_missing`, `oidc_misconfig` | `authz` |
 | `weak_random`, `jwks_spoof`, `tls_validation_bypass` | `crypto` |
+| `timing_unsafe_compare` | `crypto` |
 | `csp_missing`, `csp_unsafe_inline`, `mime_sniff_unprotected` | `xss` |
 | `clickjacking_unprotected` | `clickjacking` |
 | `hsts_missing` | `crypto` |
@@ -194,9 +196,9 @@ A section on GraphQL is present in three themes of one stack:
 
 Distribution across themes reflects different attack classes; from a single location (for example, schema YAML or a single resolver) usually only one category is exploited. Dedupe already knows: if two findings land on the same `(sink_file, sink_line)` but with a different `sink_kind`, one gets `[CROSS_SINK_MERGE]`, the rest become `alternative_sink_kinds`.
 
-## Sink_kind disambiguation (3.4.0)
+## Sink_kind disambiguation
 
-The new `sink_kind` values in 3.4.0 are close in meaning to existing ones — for the worker, boundaries are fixed so there is no classification "lottery":
+Several `sink_kind` values are close in meaning — for the worker, boundaries are fixed so there is no classification "lottery":
 
 | Case | sink_kind | Do not confuse with |
 | --- | --- | --- |
@@ -204,7 +206,10 @@ The new `sink_kind` values in 3.4.0 are close in meaning to existing ones — fo
 | Webhook **with** HMAC, but without nonce/timestamp/idempotency | `webhook_replay` | `webhook_unverified` (no HMAC at all) |
 | Direct call of `mt_rand`/`rand`/`uniqid`/`microtime` for a security-sensitive value | `weak_random` | `hardcoded_secret` (literal in code) |
 | Token/secret leak in HTTP response body (JSON / template render) | `secret_in_response` | `pii_in_logs` (leak to log/file/backup) |
-| Admin UI displays a raw token field without masking | `sensitive_field_unmasked` | `secret_in_response` (response body), `pii_in_logs` (logs) |
+| A response, export (API, PDF, CSV) or admin UI returns a sensitive field that the application masks or gates on another path | `sensitive_field_unmasked` | `secret_in_response` (a secret in a response body that no other path masks), `pii_in_logs` (logs). The criterion is the masking or gating neighbour path, not a judgement that the consumer does not need the field. |
+| Secret / token / API key stored in plaintext in a DB column, a JSON config or the session | `hardcoded_secret`, Category `secret_at_rest` | `weak_hash` (the value is hashed, weakly). Personal data stored in plaintext is not a secret and does not belong in this row. Do not invent an `other:plaintext_*` spelling. |
+| `==` / `===` / `strcmp` / `in_array` on a secret, token or signature (no `hash_equals`) | `timing_unsafe_compare` | `type_juggling` — only when the exploitation of loose typing is traced: a magic hash `0e…`, `==` between a string and a number or array, `in_array` without strict. When in doubt, `timing_unsafe_compare`. |
+| Attempt / frequency limit missing or ineffective: the limiter keys on a spoofable or shared identity, the counter is not persisted, a newly issued code resets it | `rate_limit_missing` | `missing_authz` (an authorization check is missing). |
 | `X-Content-Type-Options: nosniff` missing on file-download / user-upload endpoint | `mime_sniff_unprotected` | `secret_in_response` (response leaks a secret) / `stacktrace_exposed` (response leaks debug info). Canonical exploit: stored XSS via SVG/HTML masquerade — hence family `xss`. JSON-as-HTML sniffing for XS-Search is a secondary path. |
 | OAuth/OIDC `redirect_uri` matched by prefix/regex; missing `aud`/`iss` validation; attacker-controlled issuer URL | `oidc_misconfig` | `missing_authz` (no authz check in application code), `oauth_state_missing` (callback CSRF — distinct row) |
 | N1QL / Couchbase string-concatenation in queries | `nosql_injection` | `native_sql_concat` (reserved for actual SQL drivers / PDO / mysqli / pg_* / cursor.execute) |

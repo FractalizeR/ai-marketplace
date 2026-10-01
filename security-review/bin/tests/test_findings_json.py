@@ -207,8 +207,38 @@ class ExportSchemaTests(unittest.TestCase):
             set(entry) - {"verdict", "sink_hash", "matched_to", "sink_file", "sink_line",
                           "sink_kind", "root_cause_family", "enclosing_symbol",
                           "claimed_root_cause", "blockers", "condition_keys",
-                          "source_file", "slice_id", "flags"},
+                          "discovered_via", "source_file", "slice_id", "flags"},
             set(), "findings.json entry shape must not change",
+        )
+
+    def test_bucket_entries_carry_discovered_via(self):
+        # Additive under schema 1: `## Checklist coverage` and triage read the
+        # attribution of every verdict, not only `confirmed`.
+        snippet = "$q = $em->createQuery($s);"
+        merged, manual = df.dedupe([self._confirmed(snippet)])
+        nv = df.NeedsValidation(
+            sink_file="src/Repo.php", sink_line=42, sink_kind="dql_concat",
+            root_cause_family="injection", enclosing_symbol="Repo::find",
+            sink_snippet=snippet, discovered_via="checklist:checklists/core/injection.md",
+        )
+        hn = df.HardeningNote(
+            sink_file="src/Other.php", sink_line=8, sink_kind="csrf_missing",
+            root_cause_family="authz", enclosing_symbol="Other::run",
+            sink_snippet="doIt();", text="note", discovered_via="exploratory",
+        )
+        bare = df.HardeningNote(
+            sink_file="src/Other.php", sink_line=9, sink_kind="csrf_missing",
+            root_cause_family="authz", enclosing_symbol="Other::run",
+            sink_snippet="doMore();", text="note",
+        )
+        pipeline.attach_side_records(merged, [nv], [])
+
+        payload = build_findings_export(merged, manual, [], [hn, bare])
+        self.assertEqual(
+            payload["needs_validation"][0]["discovered_via"], "checklist:checklists/core/injection.md"
+        )
+        self.assertEqual(
+            [e["discovered_via"] for e in payload["hardening"]], ["exploratory", ""]
         )
 
     def test_unmatched_records_carry_null_matched_to(self):

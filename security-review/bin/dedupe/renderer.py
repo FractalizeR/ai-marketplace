@@ -76,10 +76,10 @@ _DISCOVERED_VIA_LINE_RE = re.compile(
 def _normalize_discovered_via_in_body(body: str) -> str:
     """Re-normalize a `Discovered via` line replayed verbatim from `raw_body`.
 
-    Unlike `Finding` (normalized once at parse time into `f.discovered_via`,
-    see `parser.py`), `NeedsValidation`/`HardeningNote` have no
-    `discovered_via` field of their own, so their standalone renderers must
-    re-normalize the line themselves rather than replaying it verbatim.
+    Standalone `NeedsValidation`/`HardeningNote` entries normalize the line
+    they replay rather than overwrite it with the parsed `discovered_via`
+    (as `render_finding` does): a record built without a parse, as library
+    callers do, carries the line in `raw_body` only.
     """
     m = _DISCOVERED_VIA_LINE_RE.search(body)
     if not m:
@@ -541,33 +541,35 @@ def _list_all_on_disk_checklists(plugin_root: Path) -> list[str]:
     return out
 
 
-def _findings_per_checklist(merged: Iterable[MergedFinding]) -> dict[str, int]:
-    """Count merged findings whose `discovered_via` references each checklist.
+def _checklists_cited(discovered_via: str) -> set[str]:
+    """Checklist tails a `Discovered via` value cites, each once.
 
     Format the worker emits: `checklist:<file>` (see agents/security.md).
     Workers may write either an absolute path or a plugin-root-relative one;
     both are normalized via `checklist_tail` (same primitive as
     `_normalize_checklist_path` and `parser.normalize_discovered_via`) so
     coverage attribution lines up regardless of which form the worker used,
-    or which install produced it.
-    Multi-checklist references separated by commas/whitespace are counted
-    against each checklist mentioned.
+    or which install produced it. Older waves list several sources separated
+    by commas/whitespace; each one is cited.
     """
-    counts: dict[str, int] = {}
-    for mf in merged:
-        dv = (mf.primary.discovered_via or "").strip()
-        if not dv:
+    cited: set[str] = set()
+    for token in re.split(r"[,\s]+", (discovered_via or "").strip()):
+        if not token.startswith("checklist:"):
             continue
-        # Tokenize on commas / whitespace so workers may list multiple sources.
-        for token in re.split(r"[,\s]+", dv):
-            if not token.startswith("checklist:"):
-                continue
-            path = token.split(":", 1)[1].strip()
-            if not path:
-                continue
-            tail = checklist_tail(path)
-            if tail is None:
-                tail = path.removeprefix("./")
+        path = token.split(":", 1)[1].strip()
+        if not path:
+            continue
+        tail = checklist_tail(path)
+        cited.add(tail if tail is not None else path.removeprefix("./"))
+    return cited
+
+
+def _count_per_checklist(records: Iterable) -> dict[str, int]:
+    """Count records citing each checklist; duck-typed over `discovered_via`
+    (Finding, NeedsValidation, HardeningNote)."""
+    counts: dict[str, int] = {}
+    for record in records:
+        for tail in _checklists_cited(record.discovered_via):
             counts[tail] = counts.get(tail, 0) + 1
     return counts
 
@@ -576,15 +578,23 @@ def _render_checklist_coverage(
     waves_plan: list[dict] | None,
     merged: list[MergedFinding],
     plugin_root: Path,
+    *,
+    manual: Iterable[MergedFinding] = (),
+    needs_validation: Iterable[NeedsValidation] = (),
+    hardening: Iterable[HardeningNote] = (),
 ) -> list[str]:
     """Build the `## Checklist coverage` block.
 
     Three states per checklist:
-      - active + N findings: in waves_plan AND ≥1 finding references it.
-      - active + 0 findings: in waves_plan AND no finding references it.
+      - active + records: in waves_plan AND ≥1 record of any verdict cites it.
+      - active + nothing: in waves_plan AND no record cites it (`← was empty`).
       - inactive: on disk under checklists/ but absent from waves_plan; tagged
         with the stack folder it belongs to (so the operator immediately sees
         why it wasn't activated for the current run's stack).
+
+    The unit is a worker record: `confirmed` counts the primary of each
+    `merged`/`manual` group; `needs_validation`/`hardening` count every
+    record passed in, attached or standalone — the caller passes each once.
 
     waves_plan=None → returns [] (back-compat).
     """
@@ -610,7 +620,9 @@ def _render_checklist_coverage(
                 if wave_id not in waves_per_checklist[rel]:
                     waves_per_checklist[rel].append(wave_id)
 
-    finding_counts = _findings_per_checklist(merged)
+    confirmed_counts = _count_per_checklist(mf.primary for mf in [*merged, *manual])
+    nv_counts = _count_per_checklist(needs_validation)
+    hardening_counts = _count_per_checklist(hardening)
 
     # On-disk inventory minus activated → "not activated" set.
     on_disk = _list_all_on_disk_checklists(plugin_root)
@@ -624,11 +636,14 @@ def _render_checklist_coverage(
     for rel in activated:
         waves = waves_per_checklist.get(rel) or []
         wave_label = f" ({', '.join(waves)})" if waves else ""
-        n = finding_counts.get(rel, 0)
-        if n > 0:
-            lines.append(f"- `{rel}`{wave_label}: activated, {n} findings")
-        else:
-            lines.append(f"- `{rel}`{wave_label}: activated, 0 findings ← was empty")
+        c = confirmed_counts.get(rel, 0)
+        n = nv_counts.get(rel, 0)
+        h = hardening_counts.get(rel, 0)
+        empty = " ← was empty" if c + n + h == 0 else ""
+        lines.append(
+            f"- `{rel}`{wave_label}: activated, {c} confirmed, "
+            f"{n} needs_validation, {h} hardening{empty}"
+        )
 
     for rel in inactive:
         stack = _checklist_stack(rel)
@@ -782,8 +797,11 @@ def render_summary(
         )
         lines.append("")
     lines.extend(_render_coverage_gaps(coverage_gaps))
+    all_needs_validation = [nv for m in list(merged) + list(manual) for nv in m.needs_validation]
+    all_needs_validation += unmatched_needs_validation or []
     coverage_lines = _render_checklist_coverage(
-        waves_plan, merged, plugin_root or _default_plugin_root()
+        waves_plan, merged, plugin_root or _default_plugin_root(),
+        manual=manual, needs_validation=all_needs_validation, hardening=all_hardening,
     )
     lines.extend(coverage_lines)
     # The estimate is priced on Anthropic tiers; a Codex run's cost is unrelated.

@@ -147,10 +147,10 @@ class Stage6InjectionSubKinds(unittest.TestCase):
             )
 
     def test_total_sink_kind_count(self):
-        """Total sink_kind count after Stage 6 should be 41 (38 + 3)."""
+        """Total sink_kind count: 41 after Stage 6, 43 with the two 5.3.0 kinds."""
         self.assertEqual(
             len(SINK_KIND_TO_FAMILY),
-            41,
+            43,
             "Total sink_kind count drifted; update this test alongside the enum.",
         )
 
@@ -292,6 +292,53 @@ class Stage6ConfidenceCaps(unittest.TestCase):
             "core/fintech.md must declare the read-side stale-cache cap "
             "(max confidence 4) for race_condition.",
         )
+
+
+class RateLimitAndTimingKinds(unittest.TestCase):
+    """5.3.0 — `rate_limit_missing` and `timing_unsafe_compare` replace the
+    recurring `other:` spellings; both get a disambiguation row and a worker
+    explanation."""
+
+    NEW_KINDS = {"rate_limit_missing": "authz", "timing_unsafe_compare": "crypto"}
+
+    def test_families_registered(self):
+        for kind, family in self.NEW_KINDS.items():
+            with self.subTest(kind=kind):
+                self.assertEqual(SINK_KIND_TO_FAMILY.get(kind), family)
+
+    def test_meta_md_disambiguation_names_each_new_kind(self):
+        text = _META_MD.read_text(encoding="utf-8")
+        start = text.find("## Sink_kind disambiguation")
+        self.assertNotEqual(start, -1, "disambiguation section not found")
+        section = text[start:].split("\n## ", 1)[0]
+        for kind in self.NEW_KINDS:
+            with self.subTest(kind=kind):
+                self.assertIn(f"| `{kind}` |", section)
+
+    def test_security_md_explains_each_new_kind(self):
+        text = _SECURITY_MD.read_text(encoding="utf-8")
+        for kind in self.NEW_KINDS:
+            with self.subTest(kind=kind):
+                self.assertRegex(text, rf"(?m)^- `{kind}` — ")
+
+
+class WorkerTemplateDiscoveredVia(unittest.TestCase):
+    """Every verdict template in agents/security.md carries `Discovered via`
+    -- `## Checklist coverage` counts all three verdicts from it."""
+
+    def test_each_verdict_template_carries_the_field(self):
+        text = _SECURITY_MD.read_text(encoding="utf-8")
+        for header in ("# Vulnerability N:", "# Needs validation N:", "# Hardening N:"):
+            with self.subTest(header=header):
+                start = text.find(header)
+                self.assertNotEqual(start, -1, f"template {header!r} not found")
+                # The confirmed template is split by a prose block; its field
+                # list is the next fenced block.
+                rest = text[start:]
+                if header.startswith("# Vulnerability"):
+                    rest = rest[rest.find("* **Confidence**"):]
+                block = rest.split("```", 1)[0]
+                self.assertIn("* **Discovered via**: checklist:checklists/<…>.md | exploratory", block)
 
 
 class ConditionKeysEnumConsistency(unittest.TestCase):

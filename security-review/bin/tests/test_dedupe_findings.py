@@ -640,6 +640,21 @@ class NeedsValidationParsingTests(unittest.TestCase):
         self.assertIn("not the dev default", nv.blockers[0])
         self.assertIn("X-Forwarded-For", nv.blockers[1])
 
+    def test_discovered_via_parsed_and_normalized(self):
+        md = _mk_needs_validation_md(
+            1, "src/RateLimiter.php", 10, "missing_authz", "authz",
+            "RateLimiter::check", "$ip = $request->getClientIp();",
+            discovered_via="checklist:/opt/example-install/checklists/core/auth.md",
+        )
+        self.assertEqual(self._parse_single_nv(md).discovered_via, "checklist:checklists/core/auth.md")
+
+    def test_missing_discovered_via_is_empty(self):
+        md = _mk_needs_validation_md(
+            1, "src/RateLimiter.php", 10, "missing_authz", "authz",
+            "RateLimiter::check", "$ip = $request->getClientIp();",
+        )
+        self.assertEqual(self._parse_single_nv(md).discovered_via, "")
+
 
 class HardeningParsingTests(unittest.TestCase):
     """Parsing `# Hardening N` blocks into `HardeningNote` objects."""
@@ -671,6 +686,17 @@ class HardeningParsingTests(unittest.TestCase):
         self.assertEqual(
             hn.sink_hash,
             hashlib.sha256(hn.sink_snippet.encode("utf-8")).hexdigest()[:8],
+        )
+
+    def test_discovered_via_parsed_and_normalized(self):
+        md = _mk_hardening_md(
+            1, "src/Admin.php", 5, "csrf_missing", "authz", "Admin::update",
+            "$this->save($request->all());",
+            discovered_via="checklist:stacks/symfony/auth.md",
+        )
+        self.assertEqual(
+            self._parse_single_hardening(md).discovered_via,
+            "checklist:checklists/stacks/symfony/auth.md",
         )
 
     def test_has_no_severity_or_confidence_attribute(self):
@@ -1116,6 +1142,42 @@ class DedupeTests(unittest.TestCase):
         merged, manual = df.dedupe([f_low, f_high])
         self.assertIn(df.FLAG_CONFIDENCE_DISAGREEMENT, merged[0].flags)
 
+    def test_every_known_other_kind_canonicalizes_kind_and_family(self):
+        for custom, (kind, family) in pipeline.KNOWN_OTHER_KINDS.items():
+            with self.subTest(custom=custom):
+                self.assertTrue(custom.startswith("other:"))
+                self.assertEqual(df.SINK_KIND_TO_FAMILY.get(kind), family)
+                f = df.Finding(
+                    title_line="h", sink_file="src/X.php", sink_line=1,
+                    sink_kind=custom, root_cause_family="",
+                    enclosing_symbol="X::run", sink_snippet="run();",
+                    severity="Medium", confidence=8,
+                )
+                merged, manual = df.dedupe([f])
+                self.assertEqual(manual, [])
+                self.assertEqual(
+                    (merged[0].primary.sink_kind, merged[0].primary.root_cause_family),
+                    (kind, family),
+                )
+
+    def test_old_wave_other_rate_limit_key_joins_auto_dedupe(self):
+        """A pre-5.3 wave spelling merges with a canonical `rate_limit_missing`
+        finding on the same sink instead of going to manual review."""
+        snippet = "$limiter = $this->factory->create($request->getClientIp());"
+        md = _mk_finding_md(
+            1, "src/Security/LoginThrottle.php", 21, "other:rate_limit_key",
+            "other:rate_limit_key", "LoginThrottle::consume", snippet, severity="Medium",
+        ) + _mk_finding_md(
+            2, "src/Security/LoginThrottle.php", 21, "rate_limit_missing",
+            "authz", "LoginThrottle::consume", snippet, severity="High",
+        )
+        findings = df.parse_findings_file(_write_findings(md, "SECURITY_REVIEW_RESULTS_W1.md"))
+        merged, manual = df.dedupe(findings)
+        self.assertEqual(manual, [])
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0].primary.sink_kind, "rate_limit_missing")
+        self.assertEqual(merged[0].primary.root_cause_family, "authz")
+
     def test_known_other_kind_normalised_to_canonical(self):
         """`other:tokens_visible_in_ui` is a known custom kind that recurs
         across projects (admin UI exposes OAuth tokens as plain TextField).
@@ -1140,9 +1202,27 @@ class DedupeTests(unittest.TestCase):
         self.assertNotIn(df.FLAG_CUSTOM_SINK, merged[0].flags,
                          "normalised kind must not retain CUSTOM_SINK flag")
 
-    def test_known_other_kind_preserves_explicit_standard_family(self):
-        """If the worker set sink_kind=other:* but root_cause_family is already
-        standard (e.g. `disclosure`), the pre-pass keeps the worker's family."""
+    def test_known_other_kind_overrides_worker_family_with_enum_family(self):
+        """A worker's explicit standard family that disagrees with the enum
+        is replaced: `rate_limit_missing` belongs to `authz`."""
+        f = df.Finding(
+            title_line="h",
+            sink_file="src/Security/LoginThrottle.php", sink_line=21,
+            sink_kind="other:rate_limit_key",
+            root_cause_family="business_logic",
+            enclosing_symbol="LoginThrottle::consume",
+            sink_snippet="$limiter->consume();",
+            severity="Medium", confidence=8,
+        )
+        merged, manual = df.dedupe([f])
+        self.assertEqual(manual, [])
+        self.assertEqual(
+            (merged[0].primary.sink_kind, merged[0].primary.root_cause_family),
+            ("rate_limit_missing", "authz"),
+        )
+
+    def test_known_other_kind_keeps_matching_explicit_family(self):
+        """A worker family that already equals the enum family stays as is."""
         f = df.Finding(
             title_line="h",
             sink_file="src/Admin/X.php", sink_line=10,
@@ -1898,7 +1978,8 @@ class AbsolutePathNormalizationEndToEndTests(unittest.TestCase):
             self.assertNotIn(self.FOREIGN_ROOT, text)
 
         self.assertIn(
-            "`checklists/core/business_logic.md` (W5): activated, 1 findings",
+            "`checklists/core/business_logic.md` (W5): activated, 1 confirmed, "
+            "1 needs_validation, 1 hardening",
             report_text,
         )
         self.assertIn(

@@ -54,12 +54,41 @@ KNOWN_OTHER_KINDS: dict[str, tuple[str, str]] = {
     "other:tokens_visible_in_ui": ("sensitive_field_unmasked", "disclosure"),
     "other:oauth_tokens_in_admin_ui": ("sensitive_field_unmasked", "disclosure"),
     "other:secrets_visible_in_admin_ui": ("sensitive_field_unmasked", "disclosure"),
-    # Plaintext OAuth credentials at rest (DB, JSON config column).
+    # Plaintext secrets / OAuth credentials at rest (DB column, JSON config, session).
     # Already handled by hardcoded_secret/crypto, but workers sometimes invent
     # a custom kind for this — normalise to the canonical pair.
     "other:plaintext_oauth_tokens": ("hardcoded_secret", "crypto"),
     "other:oauth_tokens_plaintext_at_rest": ("hardcoded_secret", "crypto"),
     "other:plaintext_credentials_at_rest": ("hardcoded_secret", "crypto"),
+    "other:plaintext_secret_at_rest": ("hardcoded_secret", "crypto"),
+    "other:plaintext_secret_storage": ("hardcoded_secret", "crypto"),
+    "other:credential_at_rest_plaintext": ("hardcoded_secret", "crypto"),
+    "other:secret_stored_plaintext": ("hardcoded_secret", "crypto"),
+    "other:secret_plaintext_at_rest": ("hardcoded_secret", "crypto"),
+    "other:plaintext_oauth_credentials": ("hardcoded_secret", "crypto"),
+    "other:plaintext_access_token": ("hardcoded_secret", "crypto"),
+    "other:plaintext_integration_token": ("hardcoded_secret", "crypto"),
+    "other:oauth_token_plaintext_at_rest": ("hardcoded_secret", "crypto"),
+    # Secret, token or signature compared in non-constant time.
+    "other:non_constant_time_secret_compare": ("timing_unsafe_compare", "crypto"),
+    "other:timing_attack_token_comparison": ("timing_unsafe_compare", "crypto"),
+    "other:timing_attack_secret_comparison": ("timing_unsafe_compare", "crypto"),
+    "other:timing_attack": ("timing_unsafe_compare", "crypto"),
+    "other:timing_attack_secret_compare": ("timing_unsafe_compare", "crypto"),
+    "other:timing_unsafe_secret_compare": ("timing_unsafe_compare", "crypto"),
+    "other:non_constant_time_compare": ("timing_unsafe_compare", "crypto"),
+    "other:timing_secret_compare": ("timing_unsafe_compare", "crypto"),
+    "other:timing_unsafe_compare": ("timing_unsafe_compare", "crypto"),
+    "other:timing_leaky_secret_comparison": ("timing_unsafe_compare", "crypto"),
+    # Attempt/frequency limit missing, or keyed on a spoofable or shared identity.
+    "other:missing_rate_limit": ("rate_limit_missing", "authz"),
+    "other:missing_login_throttling": ("rate_limit_missing", "authz"),
+    "other:auth_rate_limit": ("rate_limit_missing", "authz"),
+    "other:rate_limit_identity_spoof": ("rate_limit_missing", "authz"),
+    "other:rate_limit_key_collapse": ("rate_limit_missing", "authz"),
+    "other:rate_limit_keying": ("rate_limit_missing", "authz"),
+    "other:rate_limit_key_shared": ("rate_limit_missing", "authz"),
+    "other:rate_limit_key": ("rate_limit_missing", "authz"),
 }
 
 
@@ -83,10 +112,10 @@ def _normalize_known_other_kinds(findings: list[Finding | NeedsValidation | Hard
             continue
         new_kind, new_family = canonical
         f.sink_kind = new_kind
-        # Only overwrite family if it was empty or also custom — preserve
-        # an explicit standard family the worker may have already set.
-        if not f.root_cause_family or f.root_cause_family.startswith("other:"):
-            f.root_cause_family = new_family
+        # The enum family wins over the worker's: the family is half of the
+        # dedup key, so a mismatched one would keep the record apart from its
+        # canonical peers.
+        f.root_cause_family = new_family
 
 
 # ---------------------------------------------------------------------------

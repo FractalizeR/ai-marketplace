@@ -216,6 +216,29 @@ class ChecklistTailNormalizationTests(unittest.TestCase):
                 "exploratory checklist:/opt/example-install/checklists/core/a.md",
                 "exploratory checklist:checklists/core/a.md",
             ),
+            # A layer path without the `checklists/` root gets it restored.
+            ("checklist:core/auth.md", "checklist:checklists/core/auth.md"),
+            (
+                "checklist:stacks/symfony/auth.md",
+                "checklist:checklists/stacks/symfony/auth.md",
+            ),
+            (
+                "checklist:integrations/oauth-oidc/auth.md",
+                "checklist:checklists/integrations/oauth-oidc/auth.md",
+            ),
+            ("checklist:./core/auth.md", "checklist:checklists/core/auth.md"),
+            (
+                "checklist:core/auth.md, checklist:stacks/symfony/auth.md",
+                "checklist:checklists/core/auth.md, checklist:checklists/stacks/symfony/auth.md",
+            ),
+            (
+                "checklist:core/auth.md exploratory",
+                "checklist:checklists/core/auth.md exploratory",
+            ),
+            # No layer root -> not guessed at.
+            ("checklist:auth.md", "checklist:auth.md"),
+            ("checklist:docs/core/auth.md", "checklist:docs/core/auth.md"),
+            ("checklist:core/auth", "checklist:core/auth"),
         ]
         for raw, expected in cases:
             with self.subTest(raw=raw):
@@ -321,12 +344,13 @@ class ChecklistCoverageBlockTests(unittest.TestCase):
         )
         self.assertIn("## Checklist coverage", summary)
         self.assertIn(
-            "`checklists/core/auth.md` (W1): activated, 2 findings",
+            "`checklists/core/auth.md` (W1): activated, 2 confirmed, "
+            "0 needs_validation, 0 hardening\n",
             summary,
         )
 
     def test_active_checklist_with_zero_findings_marked_was_empty(self):
-        """A checklist in waves_plan with no findings → '0 findings ← was empty'."""
+        """A checklist in waves_plan no record cites → all three zero, '← was empty'."""
         cl = self.PLUGIN_ROOT / "checklists" / "core" / "crypto.md"
         self.assertTrue(cl.is_file())
         plan = [{
@@ -340,9 +364,101 @@ class ChecklistCoverageBlockTests(unittest.TestCase):
             plugin_root=self.PLUGIN_ROOT,
         )
         self.assertIn(
-            "`checklists/core/crypto.md` (W4): activated, 0 findings ← was empty",
+            "`checklists/core/crypto.md` (W4): activated, 0 confirmed, "
+            "0 needs_validation, 0 hardening ← was empty",
             summary,
         )
+
+    def _plan(self, *rel_paths: str) -> list[dict]:
+        return [{
+            "wave_id": "W1",
+            "slice_id": "W1_PART1",
+            "checklists": [str(self.PLUGIN_ROOT / rel) for rel in rel_paths],
+        }]
+
+    def test_counts_each_verdict_and_manual(self):
+        """Unit = worker record: the primary of each merged AND manual group;
+        every needs_validation / hardening record, attached or standalone."""
+        auth = "checklist:checklists/core/auth.md"
+        merged = [self._finding_with_discovered_via(auth)]
+        merged[0].merged_from.append(_mk_finding())
+        merged[0].merged_from[0].discovered_via = auth
+        merged[0].needs_validation.append(NeedsValidation(discovered_via=auth))
+        merged[0].hardening.append(HardeningNote(discovered_via=auth))
+        manual = [self._finding_with_discovered_via(auth)]
+        manual[0].hardening.append(HardeningNote(discovered_via=auth))
+        summary = render_summary(
+            merged, manual,
+            waves_plan=self._plan("checklists/core/auth.md"),
+            plugin_root=self.PLUGIN_ROOT,
+            unmatched_needs_validation=[NeedsValidation(discovered_via=auth)],
+            unmatched_hardening=[HardeningNote(discovered_via="exploratory")],
+        )
+        self.assertIn(
+            "`checklists/core/auth.md` (W1): activated, 2 confirmed, "
+            "2 needs_validation, 2 hardening\n",
+            summary,
+        )
+
+    def test_bucket_only_checklist_is_not_marked_empty(self):
+        summary = render_summary(
+            [], [],
+            waves_plan=self._plan("checklists/core/crypto.md"),
+            plugin_root=self.PLUGIN_ROOT,
+            unmatched_hardening=[HardeningNote(discovered_via="checklist:checklists/core/crypto.md")],
+        )
+        self.assertIn(
+            "`checklists/core/crypto.md` (W1): activated, 0 confirmed, "
+            "0 needs_validation, 1 hardening\n",
+            summary,
+        )
+
+    def test_unmarked_path_from_a_parsed_wave_is_counted(self):
+        """`checklist:core/auth.md` (no `checklists/` root) is normalized at
+        parse time and counts against the activated `checklists/core/auth.md`."""
+        from dedupe.parser import parse_wave
+        with tempfile.TemporaryDirectory() as td:
+            wave = Path(td) / "W1.md"
+            wave.write_text(
+                "<!-- wave_format: 2 -->\n"
+                "# Hardening 1: [x]: `src/A.php:3`\n\n"
+                "* **sink_kind**: csrf_missing\n"
+                "* **root_cause_family**: authz\n"
+                "* **enclosing_symbol**: A::run\n"
+                "* **sink_snippet**: run();\n"
+                "* **text**: observation\n"
+                "* **Discovered via**: checklist:core/auth.md\n",
+                encoding="utf-8",
+            )
+            parsed = parse_wave(wave)
+        self.assertEqual(parsed.hardening[0].discovered_via, "checklist:checklists/core/auth.md")
+        summary = render_summary(
+            [], [],
+            waves_plan=self._plan("checklists/core/auth.md"),
+            plugin_root=self.PLUGIN_ROOT,
+            unmatched_hardening=parsed.hardening,
+        )
+        self.assertIn("activated, 0 confirmed, 0 needs_validation, 1 hardening\n", summary)
+
+    def test_record_citing_one_checklist_twice_counts_once(self):
+        auth = "checklist:checklists/core/auth.md"
+        summary = render_summary(
+            [self._finding_with_discovered_via(f"{auth}, {auth}")], [],
+            waves_plan=self._plan("checklists/core/auth.md"),
+            plugin_root=self.PLUGIN_ROOT,
+        )
+        self.assertIn("activated, 1 confirmed, 0 needs_validation, 0 hardening\n", summary)
+
+    def test_several_checklists_in_one_value_each_counted(self):
+        summary = render_summary(
+            [self._finding_with_discovered_via(
+                "checklist:checklists/core/auth.md, checklist:checklists/core/crypto.md"
+            )], [],
+            waves_plan=self._plan("checklists/core/auth.md", "checklists/core/crypto.md"),
+            plugin_root=self.PLUGIN_ROOT,
+        )
+        self.assertIn("`checklists/core/auth.md` (W1): activated, 1 confirmed", summary)
+        self.assertIn("`checklists/core/crypto.md` (W1): activated, 1 confirmed", summary)
 
     def test_inactive_checklist_tagged_with_stack(self):
         """Stack checklists not in waves_plan -> marked '(stack: <stack>)'."""

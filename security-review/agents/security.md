@@ -38,6 +38,8 @@ Concrete rules:
 
 You are allowed to read any project file via Read/Grep/Glob/MCP. The slice defines **what must be covered** and **where to look first**, without forbidding data flow tracing into any file.
 
+A `vendor/` path in `target_files` is the entry point or authenticator of a package the project mounts (its CONTEXT.md item carries `package`): judge how the project exposes it — routes, firewall, access_control — and read its code like any project file; do not report issues of the package that no project route or configuration reaches.
+
 ### Recon-gap slices (`slice_id` starts with `WGAP_`)
 
 A `WGAP_PART<n>` slice is the follow-up pass on what static recon could not cover. **Before anything else, read `<review_root>/recon_gaps.json`** (`{schema_version: 1, items: [...]}`; each item has `kind` — `coverage` | `extractor_failed` | `uninterpreted` — plus `section_path`, `reason` and `files`; a `coverage` item also has `declared` (filesystem matches the inventory lists), `found` (filesystem matches) and `missing_pct` (missing / found)). If the file is missing or its `schema_version` is not 1, work from `target_files` alone.
@@ -161,6 +163,7 @@ Each finding must have:
 - `root_cause_family` from the closed enum or `other:<name>`
 - `enclosing_symbol` as `Class::method` or `function name`
 - `sink_snippet` — normalized text ±2 lines around the sink (instructions below)
+- `Discovered via` — exactly one value: `checklist:checklists/<…>.md` (the checklist whose item led you to the finding) or `exploratory`
 - Data path (sink-based) / attack precondition chain (missing-defense), exploitation scenario, recommendation
 
 ### Optional fields
@@ -170,7 +173,7 @@ Each finding must have:
 
 ### Required fields for `needs_validation` / `hardening`
 
-Both buckets share the same location fields as above (`sink_file:sink_line` in the header, `sink_kind`, `root_cause_family`, `enclosing_symbol`, `sink_snippet`) but **never** `Severity`/`Confidence` — do not emit those fields on these two verdicts.
+Both buckets share the same location fields as above (`sink_file:sink_line` in the header, `sink_kind`, `root_cause_family`, `enclosing_symbol`, `sink_snippet`) and `Discovered via`, but **never** `Severity`/`Confidence` — do not emit those fields on these two verdicts.
 
 - `needs_validation` additionally requires: `claimed_root_cause` (what you believe the root cause is, pending confirmation), `trace` (the code path you followed), `blockers` (one or more concrete missing facts — what specifically you cannot confirm from the repo alone; must be non-empty), and at least one of `validation_plan_local` / `validation_plan_deployment` (how to close the gap — a local check vs. something only checkable in the deployment). `condition_keys` from the closed enum below.
 - `hardening` additionally requires: `text` (the observation itself and why no principal/resource is affected). `condition_keys` from the closed enum below when a precondition applies — never one of the keys excluded in "## VERDICT BUCKETS".
@@ -183,7 +186,7 @@ Custom value via `other:<name>` (same escape-hatch convention as `sink_kind`). S
 
 ### Closed enum `sink_kind`
 
-`dql_concat`, `native_sql_concat`, `unsafe_html_render`, `template_raw`, `ssti`, `unserialize_untrusted`, `command_exec`, `file_include_dynamic`, `path_traversal`, `ldap_injection`, `xpath_injection`, `nosql_injection`, `redirect_open`, `weak_hash`, `hardcoded_secret`, `cors_misconfig`, `missing_authz`, `idor_lookup`, `xxe`, `ssrf`, `mass_assignment`, `csrf_missing`, `decimal_arith`, `race_condition`, `webhook_unverified`, `pii_in_logs`, `stacktrace_exposed`, `type_juggling`, `oauth_state_missing`, `webhook_replay`, `weak_random`, `secret_in_response`, `sensitive_field_unmasked`, `csp_missing`, `csp_unsafe_inline`, `clickjacking_unprotected`, `hsts_missing`, `mime_sniff_unprotected`, `jwks_spoof`, `oidc_misconfig`, `tls_validation_bypass`.
+`dql_concat`, `native_sql_concat`, `unsafe_html_render`, `template_raw`, `ssti`, `unserialize_untrusted`, `command_exec`, `file_include_dynamic`, `path_traversal`, `ldap_injection`, `xpath_injection`, `nosql_injection`, `redirect_open`, `weak_hash`, `hardcoded_secret`, `cors_misconfig`, `missing_authz`, `idor_lookup`, `xxe`, `ssrf`, `mass_assignment`, `csrf_missing`, `decimal_arith`, `race_condition`, `webhook_unverified`, `pii_in_logs`, `stacktrace_exposed`, `type_juggling`, `oauth_state_missing`, `webhook_replay`, `weak_random`, `secret_in_response`, `sensitive_field_unmasked`, `csp_missing`, `csp_unsafe_inline`, `clickjacking_unprotected`, `hsts_missing`, `mime_sniff_unprotected`, `jwks_spoof`, `oidc_misconfig`, `tls_validation_bypass`, `rate_limit_missing`, `timing_unsafe_compare`.
 
 Custom type via `other:<name>` (excluded from auto-dedup, goes to `## Manual review required`).
 
@@ -195,7 +198,7 @@ Custom type via `other:<name>` (excluded from auto-dedup, goes to `## Manual rev
 - `webhook_replay` — webhook with HMAC signature, but without nonce/timestamp/idempotency-key. Without HMAC → `webhook_unverified`.
 - `weak_random` — `mt_rand`/`rand`/`uniqid`/`microtime` for security-critical values (token, session id, password reset, OAuth state). **Do not apply** to wrappers that use `random_bytes` under the hood (Laravel `Str::random()` with PHP 7+).
 - `secret_in_response` — token/secret leak in HTTP response body (JSON / template render). Logs/backup/file dump → `pii_in_logs`.
-- `sensitive_field_unmasked` — admin UI exposes raw token/secret field (EasyAdmin/Sonata `TextField('accessToken')` without mask).
+- `sensitive_field_unmasked` — a response, export or admin UI returns a sensitive field that the application masks or gates on another path (an API serializer or a PDF export returns what the neighbouring endpoint masks; EasyAdmin/Sonata `TextField('accessToken')` where the rest of the UI masks it). The masking or gating neighbour path is the criterion — not a judgement that the consumer does not need the field.
 - `jwks_spoof` — JWT verifier accepts a token whose signing material is attacker-controlled: `alg: none`, algorithm confusion RS256→HS256, `kid` / `jku` / `x5u` header injection, embedded `jwk` trusted without external pin. Family `crypto`. Detected in `integrations/jwt-generic/`.
 - `oidc_misconfig` — OAuth/OIDC server-side configuration flaw distinct from `oauth_state_missing`: `redirect_uri` validated by prefix/regex instead of exact match, missing `aud`/`iss` validation, attacker-controlled issuer URL. Family `authz`. Detected in `integrations/oauth-oidc/`.
 - `tls_validation_bypass` — TLS peer verification explicitly disabled when fetching a security-critical endpoint (JWKS / OIDC discovery / OAuth token endpoint). Family `crypto`. Detected in `integrations/{jwt-generic,oauth-oidc}/`.
@@ -203,8 +206,14 @@ Custom type via `other:<name>` (excluded from auto-dedup, goes to `## Manual rev
 ### New in 3.6.0 — injection sub-kinds
 
 - `ldap_injection` — user input concatenated into an LDAP filter or DN without `ldap_escape(..., LDAP_ESCAPE_FILTER)` / `LDAP_ESCAPE_DN`; bind/search executed against the assembled filter. Family `injection`. Do not use for plain SQL/NoSQL — distinct sink type.
-- `xpath_injection` — user input concatenated into an XPath expression (`xpath()`, `DOMXPath::query()`, `SimpleXMLElement->xpath()`) without parameterization. Family `injection`. The XPath 2.0 `doc()` function (SSRF-equivalent) is only available on XPath 2.0 engines (SAXON, Saxon.NET, eXist-db) and is **not** reachable from PHP `DOMXPath` / `SimpleXMLElement->xpath()` (XPath 1.0 only); on XSLT 1.0 processors the analogous risk is the XSLT `document()` function.
+- `xpath_injection` — user input concatenated into an XPath expression (`xpath()`, `DOMXPath::query()`, `SimpleXMLElement->xpath()`) without parameterization. Family `injection`.
 - `nosql_injection` — operator/where-clause/aggregation-pipeline injection in NoSQL stores (MongoDB `$where`, array-as-operator from `$_GET`, Couchbase N1QL concat, ElasticSearch query DSL `script`, Redis `EVAL` Lua concat). Family `injection`. Distinct from `native_sql_concat`, which is reserved for SQL drivers.
+
+### New in 5.3.0 — explanations
+
+- `rate_limit_missing` — attempts or frequency are not limited, or the limit is ineffective: the limiter keys on a spoofable or shared identity, the counter is not persisted, a newly issued code resets it. Family `authz`. A missing authorization check stays `missing_authz`.
+- `timing_unsafe_compare` — a secret, token or signature is compared in non-constant time (`==`, `===`, `strcmp`, `in_array` instead of `hash_equals`). Family `crypto`. `type_juggling` only when you trace the loose-typing exploit itself (magic hash `0e…`, `==` between a string and a number or array, `in_array` without strict); when in doubt, `timing_unsafe_compare`.
+- A secret, token or API key stored in plaintext in a DB column, a JSON config or the session is `hardcoded_secret` with Category `secret_at_rest` — no `other:` kind.
 
 ### Closed enum `root_cause_family`
 
@@ -276,8 +285,10 @@ Each `confirmed` finding:
 * **Exploitation scenario**: <steps + concrete payload or attack scenario>
 * **Impact**: <what the attacker can do>
 * **Recommendation**: <concrete solution>
-* **Discovered via**: checklist:<file> | exploratory
+* **Discovered via**: checklist:checklists/<…>.md | exploratory
 ```
+
+`Discovered via` carries exactly one value, in the form of the calibration examples below — no prose, no line numbers, no `CONTEXT.md` reference.
 
 Each `needs_validation` finding — **no `Severity`/`Confidence` fields**:
 
@@ -297,6 +308,7 @@ Each `needs_validation` finding — **no `Severity`/`Confidence` fields**:
 * **validation_plan_local**: <how to confirm from the repo/local environment, if possible>
 * **validation_plan_deployment**: <how to confirm only in the actual deployment, if that's where the fact lives>
 * **condition_keys**: <comma-separated, from the closed enum>
+* **Discovered via**: checklist:checklists/<…>.md | exploratory
 ```
 
 `blockers` must be non-empty; at least one of `validation_plan_local` / `validation_plan_deployment` must be non-empty. Omit whichever validation-plan field does not apply — do not leave both empty.
@@ -313,6 +325,7 @@ Each `hardening` finding — **no `Severity`/`Confidence` fields**:
     <normalized sink text, ±2 lines>
 * **text**: <the observation, and specifically why no principal/resource is affected>
 * **condition_keys**: <comma-separated, from the closed enum>
+* **Discovered via**: checklist:checklists/<…>.md | exploratory
 ```
 
 ## WHAT NOT TO TREAT AS AUTOMATICALLY SAFE
@@ -352,7 +365,7 @@ These are reasons NOT to silently drop a finding — they are not reasons to for
 - GitHub Actions workflows without untrusted input (forks/issue-comments — trigger outside the repo).
 - Generic DoS via slow algorithms / memory exhaustion / CPU loops.
 
-**Important**: absence of rate-limit / login-throttling / brute-force protection on auth endpoints is **a finding** (see `auth.md` → "Login throttling / rate limiting"), it does not fall under the "DoS exclusion". The difference: DoS noise = "slow algorithm", finding = "standard protection against automated auth attacks is missing".
+**Important**: a missing or ineffective attempt/frequency limit (`rate_limit_missing`) is **a finding** on auth endpoints (login, OTP, password reset), on endpoints that send a notification (SMS, e-mail, push), and on bulk destructive or issuing operations (see `auth.md` → "Throttling / rate limiting"); it does not fall under the "DoS exclusion". The difference: DoS noise = "slow algorithm", finding = "standard protection against automated abuse is missing".
 
 **Do NOT automatically exclude** (report if they pass impact assessment):
 
@@ -504,6 +517,7 @@ All 5 questions output to "PR:Admin + Impact:Low + Scope:Unchanged + no lower-pr
     #[IsGranted('ROLE_SUPER_ADMIN')]
     class AdminConfigController
 * **text**: Writes config/runtime/feature_flags.yaml behind ROLE_SUPER_ADMIN. A leaked super-admin account already changes the same flags through the other admin endpoints, so this endpoint adds no capability to a compromised account; single-tenant (no cross-tenant boundary); file not exposed to any lower-privilege observer. Worth a second look only if the app becomes multi-tenant or this role becomes reachable via privilege escalation.
+* **Discovered via**: exploratory
 ```
 
 No `condition_keys`, and specifically no `admin_only`: that key says the finding matters once an admin account is compromised, and here it does not.

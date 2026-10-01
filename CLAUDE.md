@@ -103,7 +103,7 @@ The orchestrator (`commands/security-project.md`) runs four stages in order.
 - The optional `environment` frontmatter block records how the console was resolved (`console_mode` `host|container|custom|disabled`, `console_gap`, `console_gap_reason`, …); dedupe renders `console_gap` in `## Coverage Gaps`.
 - **`project_root` vs cwd.** All `target_files`, `entry_points_in_scope` and CONTEXT.md item paths are `project_root`-relative. In worker/recipe code never assume cwd == project_root and never resolve project paths without it (`agents/security.md` "PATH RESOLUTION").
 - **`--review-root` is output-only.** Step 0.3 rejects source-tree-looking values (a past `--review-root=src` clobbered `src/.gitignore`). Keep that guard.
-- **Closed enums.** `sink_kind` (41) and `root_cause_family` (10) live in `checklists/_meta.md`, `agents/security.md` and `bin/dedupe/`; `test_enum_consistency.py` enforces alignment.
+- **Closed enums.** `sink_kind` (43) and `root_cause_family` (10) live in `checklists/_meta.md`, `agents/security.md` and `bin/dedupe/`; `test_enum_consistency.py` enforces alignment.
 - `.findings_state.json` (schema 2) holds only the verdict journal; any other schema version reads as an empty journal with a warning. An unparseable file is warned about and moved aside to `.findings_state.json.corrupt` before the next write.
 
 ## Adding to this codebase

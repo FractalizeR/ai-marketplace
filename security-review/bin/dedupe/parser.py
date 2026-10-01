@@ -445,6 +445,8 @@ def _parse_needs_validation_block(
             nv.validation_plan_deployment = value or None
         elif key == "condition_keys":
             nv.condition_keys = _parse_condition_keys(value)
+        elif key == "Discovered via":
+            nv.discovered_via = normalize_discovered_via(value)
 
         i += 1
 
@@ -501,6 +503,8 @@ def _parse_hardening_block(
             hn.text = value
         elif key == "condition_keys":
             hn.condition_keys = _parse_condition_keys(value)
+        elif key == "Discovered via":
+            hn.discovered_via = normalize_discovered_via(value)
 
         i += 1
 
