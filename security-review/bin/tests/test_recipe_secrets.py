@@ -6,12 +6,14 @@ Every credential below is synthetic.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 BIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BIN_DIR))
@@ -165,6 +167,62 @@ class DotenvRoutingTests(unittest.TestCase):
             self.assertEqual(symfony.collect_secrets(root, [], []).source_files[:1], [".env"])
 
 
+@unittest.skipUnless(shutil.which("git"), "git not on PATH")
+class DotenvRoutingFailsClosedTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def _failing_git(self) -> dict:
+        bindir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bindir)
+        stub = bindir / "git"
+        stub.write_text("#!/bin/sh\necho 'fatal: detected dubious ownership' >&2\nexit 128\n", encoding="utf-8")
+        stub.chmod(0o755)
+        return {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    def test_git_failure_inside_a_checkout_routes_no_dotenv(self):
+        _git_project(self.root, tracked=(), untracked=(".env",))
+        warnings: list[str] = []
+        with mock.patch.dict(os.environ, self._failing_git()):
+            laravel_files = laravel.collect_secrets(self.root, [], warnings).source_files
+            symfony_payload = symfony.collect_secrets(self.root, [], [])
+        self.assertEqual(laravel_files, [])
+        self.assertNotIn(".env", symfony_payload.source_files)
+        self.assertFalse(symfony_payload.data["app_secret_in_repo"])
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].startswith("dotenv_tracking_unknown: fatal: detected dubious ownership"))
+
+    def test_git_failure_in_a_monorepo_subdirectory_routes_no_dotenv(self):
+        _git(self.root, "init", "-q")
+        sub = self.root / "services" / "app"
+        sub.mkdir(parents=True)
+        (sub / ".env").write_text(DOTENV, encoding="utf-8")
+        with mock.patch.dict(os.environ, self._failing_git()):
+            self.assertEqual(laravel.collect_secrets(sub, [], []).source_files, [])
+
+    def test_tracked_dotenv_symlink_is_skipped(self):
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "credentials").write_text("FAKE=1\n", encoding="utf-8")
+        _git_project(self.root, tracked=(".env",), untracked=())
+        (self.root / ".env.local").symlink_to(outside / "credentials")
+        _git(self.root, "add", "--", ".env.local")
+        warnings: list[str] = []
+        self.assertEqual(laravel.collect_secrets(self.root, [], warnings).source_files, [".env"])
+        self.assertEqual(warnings, ["dotenv_symlink_skipped: .env.local"])
+
+    def test_non_utf8_tracked_name_does_not_crash(self):
+        _git_project(self.root, tracked=(".env",), untracked=())
+        blob = subprocess.run(["git", "hash-object", "-w", "--stdin"], cwd=self.root, input=b"X=1\n",
+                              capture_output=True, check=True).stdout.strip()
+        subprocess.run([b"git", b"update-index", b"--add", b"--cacheinfo", b"100644," + blob + b",.env.\xff"],
+                       cwd=self.root, check=True, capture_output=True)
+        warnings: list[str] = []
+        self.assertEqual(laravel.collect_secrets(self.root, [], warnings).source_files, [".env"])
+        self.assertEqual(warnings, ["dotenv_name_undecodable: 1 tracked .env* name(s) skipped"])
+
+
 @unittest.skipUnless(shutil.which("php") and shutil.which("git"), "php and git required")
 class ContextMdCarriesNoSecretTests(unittest.TestCase):
     """Full recon: no value or fragment of a synthetic secret in CONTEXT.md."""
@@ -209,6 +267,32 @@ class ContextMdCarriesNoSecretTests(unittest.TestCase):
         )
         self._assert_clean(context, secrets, "app/Services/Billing.php",
                            ("config/services.php", 4, None, "aws_access_key"))
+
+    def test_laravel_marker_snippets_carry_no_secret(self):
+        marker_key = "sk_live_FAKEmarkerKey0123"
+        literal = "FAKEcandidateLiteral42"
+        context, _ = self._recon(
+            "laravel",
+            {"require": {"laravel/framework": "^10.0", "stripe/stripe-php": "^10.0"}},
+            {
+                "app/Services/Pay.php": (
+                    "<?php\n\nnamespace App\\Services;\n\nfinal class Pay\n{\n"
+                    f"    public function a() {{ return new \\Stripe\\StripeClient('{marker_key}'); }}\n"
+                    f"    public function b() {{ return new \\Stripe\\StripeClient(['api_key' => '{literal}']); }}\n"
+                    "}\n"
+                ),
+                "app/Providers/AuthServiceProvider.php": (
+                    "<?php\n\nnamespace App\\Providers;\n\nfinal class AuthServiceProvider\n{\n"
+                    "    public function boot() { Gate::define('admin', fn ($u) => "
+                    f"hash_equals('{BODIES['app_secret']}', $u->token)); }}\n}}\n"
+                ),
+            },
+        )
+        for value in (marker_key, literal, BODIES["app_secret"]):
+            self.assertNotIn(value, context)
+        self.assertIn("StripeClient('<redacted>')", context)
+        self.assertIn("'api_key' => '<redacted>'", context)
+        self.assertIn("hash_equals('<redacted>', $u->token)", context)
 
     def test_symfony(self):
         context, secrets = self._recon(

@@ -605,11 +605,10 @@ def _validate_core_sections(text: str, res: ValidationResult) -> None:
 
 
 def _secret_entries_carry_snippet(payload: dict) -> bool:
-    """`data.candidates` is left out: the recipe writes masked snippets there
-    as the agent's input."""
-    data = payload.get("data")
-    for entries in (data.get("hardcoded_secrets") if isinstance(data, dict) else None,
-                    payload.get("items")):
+    """The recipe writes candidates as `{file, line, key, regex_match}` with no
+    snippet, so a `snippet` in `data.candidates` was copied in as well."""
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    for entries in (data.get("candidates"), data.get("hardcoded_secrets"), payload.get("items")):
         if isinstance(entries, list) and any(isinstance(e, dict) and "snippet" in e for e in entries):
             return True
     return False

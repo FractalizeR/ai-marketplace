@@ -502,7 +502,7 @@ def collect_secrets(
             "hardcoded_secret_count": len(candidates),
             "candidates": candidates,
         },
-        source_files=_secrets.dotenv_source_files(project_root, _DOTENV_UNTRACKED_FALLBACK),
+        source_files=_secrets.dotenv_source_files(project_root, _DOTENV_UNTRACKED_FALLBACK, warnings),
         enrichment_hint=_secrets.enrichment_hint(
             len(candidates),
             "`source_files` lists only the `.env*` files git tracks (outside a git work tree: "

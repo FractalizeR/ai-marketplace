@@ -14,16 +14,10 @@ import subprocess
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
+from secret_vocab import CREDENTIAL_PATTERNS
+
 CANDIDATES_CAP = 50
 
-# `regex_match` names the detector that fired.
-CREDENTIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"sk_live_[A-Za-z0-9_-]{8,}"), "stripe_live_key"),
-    (re.compile(r"sk_test_[A-Za-z0-9_-]{8,}"), "stripe_test_key"),
-    (re.compile(r"AIza[A-Za-z0-9_-]{20,}"), "google_api_key"),
-    (re.compile(r"AKIA[A-Z0-9]{16}"), "aws_access_key"),
-    (re.compile(r"\bxox[bpoa]-[A-Za-z0-9-]{10,}"), "slack_token"),
-]
 # PHP array form; the value honours backslash escapes, so `'a\'b'` is one literal.
 KEY_VALUE_PATTERN: tuple[re.Pattern[str], str] = (
     re.compile(
@@ -176,30 +170,92 @@ def capped_warning() -> str:
     )
 
 
-def git_tracked_dotenv_files(project_root: Path) -> Optional[list[str]]:
-    """Top-level `.env` / `.env.*` files git tracks under `project_root`, sorted;
-    None when git cannot answer (no git, not a work tree)."""
+class _GitUnavailable(Exception):
+    pass
+
+
+def _inside_git_checkout(project_root: Path) -> bool:
+    """A `.git` (directory, or file for a worktree/submodule) at the root or
+    any ancestor: a monorepo subdirectory audit has none at its own root."""
+    return any((d / ".git").exists() for d in (project_root, *project_root.parents))
+
+
+def _git_ls_dotenv(project_root: Path) -> list[bytes]:
     try:
         proc = subprocess.run(
             # fsmonitor would run a command from the audited repository's config.
             ["git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", ".env", ".env.*"],
-            cwd=project_root, capture_output=True, text=True, timeout=5,
+            cwd=project_root, capture_output=True, timeout=5,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except FileNotFoundError as exc:
+        raise _GitUnavailable("git not on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _GitUnavailable("git ls-files timed out") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _GitUnavailable(type(exc).__name__) from exc
     if proc.returncode != 0:
+        tail = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise _GitUnavailable((tail[-1] if tail else f"rc={proc.returncode}")[:200])
+    return [p for p in proc.stdout.split(b"\0") if p and b"/" not in p]
+
+
+def _decoded_names(raw: list[bytes], warnings: list[str]) -> set[str]:
+    names = set()
+    undecodable = 0
+    for item in raw:
+        try:
+            names.add(item.decode("utf-8"))
+        except UnicodeDecodeError:
+            undecodable += 1
+    if undecodable:
+        warnings.append(f"dotenv_name_undecodable: {undecodable} tracked .env* name(s) skipped")
+    return names
+
+
+def _routable(project_root: Path, names: Iterable[str], warnings: list[str]) -> list[str]:
+    out = []
+    for name in names:
+        path = project_root / name
+        if path.is_symlink():
+            warnings.append(f"dotenv_symlink_skipped: {name}")
+            continue
+        if path.is_file():
+            out.append(name)
+    return sorted(out)
+
+
+def git_tracked_dotenv_files(
+    project_root: Path, warnings: Optional[list[str]] = None,
+) -> Optional[list[str]]:
+    """Top-level `.env` / `.env.*` regular files git tracks under `project_root`,
+    sorted; None when git cannot answer (no git, not a work tree)."""
+    sink = warnings if warnings is not None else []
+    try:
+        raw = _git_ls_dotenv(project_root)
+    except _GitUnavailable:
         return None
-    names = {p for p in proc.stdout.split("\0") if p and "/" not in p}
-    return sorted(p for p in names if (project_root / p).is_file())
+    return _routable(project_root, _decoded_names(raw, sink), sink)
 
 
-def dotenv_source_files(project_root: Path, untracked_fallback: tuple[str, ...]) -> list[str]:
-    """`.env*` files to route: the git-tracked ones; outside a git work tree,
-    whichever of `untracked_fallback` exist."""
-    tracked = git_tracked_dotenv_files(project_root)
-    if tracked is not None:
-        return tracked
-    return [name for name in untracked_fallback if (project_root / name).is_file()]
+def dotenv_source_files(
+    project_root: Path,
+    untracked_fallback: tuple[str, ...],
+    warnings: Optional[list[str]] = None,
+) -> list[str]:
+    """`.env*` files to route: the git-tracked ones. Inside a git checkout
+    where git fails (dubious ownership, no git binary, timeout) none, with a
+    `dotenv_tracking_unknown` warning: a gitignored `.env` must not reach a
+    worker. Only with no checkout at all, whichever of `untracked_fallback`
+    exist. A symlinked `.env*` is never routed."""
+    sink = warnings if warnings is not None else []
+    try:
+        raw = _git_ls_dotenv(project_root)
+    except _GitUnavailable as exc:
+        if _inside_git_checkout(project_root):
+            sink.append(f"dotenv_tracking_unknown: {exc}; no .env* file routed")
+            return []
+        return _routable(project_root, untracked_fallback, sink)
+    return _routable(project_root, _decoded_names(raw, sink), sink)
 
 
 def enrichment_hint(count: int, source_files_note: str) -> str:

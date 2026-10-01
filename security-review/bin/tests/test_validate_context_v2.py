@@ -1818,10 +1818,19 @@ class SecretsShapeWarnings(_GapFixture, unittest.TestCase):
             with self.subTest(body=body):
                 self.assertEqual(self.validate({"secrets": body}).count(line), 1)
 
-    def test_masked_candidates_of_a_pending_section_do_not_warn(self):
+    def test_snippet_in_candidates_warns(self):
+        line = ("Section 'secrets': hardcoded secret entry carries 'snippet' — "
+                "remove it (values must not be copied)")
         warnings = self.validate({"secrets": (
             "status: pending_enrichment\nenrichment_hint: classify\ndata:\n  candidates:\n"
-            "    - file: .env\n      line: 3\n      snippet: \"APP_SECRET=<redacted:9>\"\nsource_files:\n  - .env")})
+            "    - file: .env\n      line: 3\n      snippet: \"APP_SECRET=synthetic\"\nsource_files:\n  - .env")})
+        self.assertEqual(warnings.count(line), 1)
+
+    def test_candidates_without_snippet_do_not_warn(self):
+        warnings = self.validate({"secrets": (
+            "status: pending_enrichment\nenrichment_hint: classify\ndata:\n  candidates:\n"
+            "    - file: config/app.php\n      line: 3\n      key: password\n"
+            "      regex_match: key_value_pair\nsource_files:\n  - .env")})
         self.assertEqual(warnings, [])
 
     def test_new_contract_secrets_do_not_warn(self):

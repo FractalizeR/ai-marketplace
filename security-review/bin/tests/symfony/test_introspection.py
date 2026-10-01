@@ -320,8 +320,7 @@ class RedactSecretValue(unittest.TestCase):
         self.assertEqual(intro.redact_secret_value("secret", "%env(APP_SECRET)%"), "%env(APP_SECRET)%")
 
     def test_lookalike_keys_kept(self):
-        # Not a substring regex: these contain "token"/"password" but are not
-        # in SECRET_KEYS and don't end in a ".<secret-key>" suffix.
+        # Only the last word counts; `access_token` is the firewall factory node.
         self.assertEqual(intro.redact_secret_value("csrf_token_id", "abc123"), "abc123")
         self.assertEqual(intro.redact_secret_value("password_parameter", "_password"), "_password")
         self.assertEqual(intro.redact_secret_value("access_token", "tok-xyz"), "tok-xyz")

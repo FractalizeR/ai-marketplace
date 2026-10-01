@@ -62,6 +62,7 @@ from recon.types import (  # noqa: E402
     assert_inside_project,
 )
 from recon.yaml_emit import dump_yaml_subset, dump_frontmatter  # noqa: E402
+import secret_values  # noqa: E402
 
 
 # Re-export sandbox helpers so existing callers (tests, recipes) keep working.
@@ -119,6 +120,22 @@ def _payload_to_dict(payload: SectionPayload) -> dict:
     if payload.warnings:
         out["warnings"] = payload.warnings
     return out
+
+
+def _secret_candidates(result: InventoryResult) -> list[dict]:
+    payload = result.core.get("secrets")
+    data = payload.data if payload is not None else None
+    entries = data.get("candidates") if isinstance(data, dict) else None
+    return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
+
+
+def _redact_payload(payload: SectionPayload, known: "secret_values.KnownSecrets") -> SectionPayload:
+    changes = {}
+    for name in ("items", "data", "reason", "enrichment_hint", "source_files", "warnings"):
+        value, n = known.redact_obj(getattr(payload, name))
+        if n:
+            changes[name] = value
+    return dataclasses.replace(payload, **changes) if changes else payload
 
 
 def _enrichment_marker(scope: str) -> str:
@@ -623,10 +640,20 @@ def cmd_inventory(
         "errors": result.errors,
     }
 
+    # Every string reaching CONTEXT.md, whichever collector produced it: a
+    # snippet column copied from a source line can hold a live credential.
+    known = secret_values.known_secret_values(project_root, candidates=_secret_candidates(result))
+    frontmatter, _ = known.redact_obj(frontmatter)
     body_parts = []
     for sid, payload in result.core.items():
-        body_parts.append(_section_md(sid, payload))
-    body_parts.append(_recon_bags_md(result.recon_bags))
+        body_parts.append(_section_md(sid, _redact_payload(payload, known)))
+    body_parts.append(_recon_bags_md({
+        kind: {
+            name: {k: _redact_payload(p, known) for k, p in bag_keys.items()}
+            for name, bag_keys in names.items()
+        }
+        for kind, names in result.recon_bags.items()
+    }))
 
     ensure_review_root(review_root)
     out = _write_context_atomic(review_root, frontmatter, "".join(body_parts))

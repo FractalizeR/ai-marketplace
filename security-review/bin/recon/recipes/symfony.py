@@ -2182,7 +2182,7 @@ def collect_secrets(
     if capped:
         warnings.append(_secrets.capped_warning())
 
-    dotenv_files = _secrets.dotenv_source_files(project_root, _DOTENV_UNTRACKED_FALLBACK)
+    dotenv_files = _secrets.dotenv_source_files(project_root, _DOTENV_UNTRACKED_FALLBACK, warnings)
     dotenv_committed = ".env" in dotenv_files
     app_secret_in_repo = False
     if dotenv_committed:

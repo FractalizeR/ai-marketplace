@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Optional
 
 from recon.recipes._shared import has_hidden_dir_segment
+from secret_vocab import is_secret_key
 
 
 # ---------------------------------------------------------------------------
@@ -31,19 +32,14 @@ from recon.recipes._shared import has_hidden_dir_segment
 # normalized config views the Symfony recipe builds from `extension_config()`.
 # ---------------------------------------------------------------------------
 
-# Explicit key list (not a substring regex): matched as the full key or a
-# `.`-suffix (e.g. "database.password"). Keeps `access_token`,
-# `csrf_token_id`, `password_parameter`, `token_provider` untouched even
-# though they contain "token"/"password" as a substring.
-SECRET_KEYS: tuple[str, ...] = (
-    "secret",
-    "password",
-    "passphrase",
-    "api_key",
-    "private_key",
-    "client_secret",
-    "dsn",
-    "signature_properties",
+# Config-tree keys that end in a secret word but name a SecurityBundle factory
+# node (`access_token: {token_handler: ...}`), not a value.
+CONFIG_KEY_LOOKALIKES: frozenset[str] = frozenset({"access_token"})
+# Words the free-text stderr regex anchors a key on: bare `token`, `pass`,
+# `key` or `auth` would read prose such as "Invalid token: expired" as a pair.
+_STDERR_KEY_WORDS: tuple[str, ...] = (
+    "secret", "password", "passwd", "passphrase", "credentials", "credential",
+    "api_key", "private_key", "secret_key", "access_key", "app_key", "dsn",
 )
 
 REDACTED = "<redacted>"
@@ -51,22 +47,19 @@ REDACTED = "<redacted>"
 _ENV_PLACEHOLDER_RE = re.compile(r"^%env\([^)]*\)%$")
 
 
-def _is_secret_key(key: str, *, separators: tuple[str, ...] = (".",)) -> bool:
-    """Full-key match, or a match after one of `separators` (e.g. the `.`
-    that joins tree paths like `database.password`). `redact_stderr_secrets`
-    below additionally accepts `_` (env-var style: `MAILER_PASSWORD`) — kept
-    out of the default so structured-view redaction (`redact_secret_value`)
-    stays strict and never touches `password_parameter` / `access_token`.
-    """
-    key_lower = key.strip().lower()
-    if not key_lower:
+def _is_secret_key(key: str) -> bool:
+    """`secret_vocab.is_secret_key` on the last segment of a tree path
+    (`database.password`); the vocabulary reads the last word, so an
+    env-var-style `MAILER_PASSWORD` in stderr counts as well."""
+    stripped = key.strip()
+    if not stripped:
         return False
-    if key_lower in SECRET_KEYS:
+    if stripped.lower() == "signature_properties":
         return True
-    for sep in separators:
-        if any(key_lower.endswith(sep + k) for k in SECRET_KEYS):
-            return True
-    return False
+    leaf = stripped.rsplit(".", 1)[-1]
+    if leaf.lower() in CONFIG_KEY_LOOKALIKES:
+        return False
+    return is_secret_key(leaf)
 
 
 def redact_secret_value(key: str, value):
@@ -89,12 +82,12 @@ def redact_secret_value(key: str, value):
 # `key => value`, JSON `"key":"value"`, quoted multi-word values, and URL
 # userinfo (`scheme://user:pass@`, `redis://:pass@`, `slack://TOKEN@`).
 #
-# The key group is anchored to the SECRET_KEYS words themselves (optionally
+# The key group is anchored to the `_STDERR_KEY_WORDS` words themselves (optionally
 # prefixed by `<word>.` / `<word>_`, e.g. `MAILER_PASSWORD`), not "any
 # identifier" — a generic `[\w.-]+` key would misparse adjacent prose like
 # "connection failed: password: hunter2" (the first colon's greedy value
 # swallows "password:" before it gets a chance to be matched as its own key).
-_SECRET_WORDS_ALT = "|".join(re.escape(k) for k in SECRET_KEYS)
+_SECRET_WORDS_ALT = "|".join(re.escape(k) for k in _STDERR_KEY_WORDS)
 _KV_RE = re.compile(
     rf"(?i)(?<![\w.-])(?P<key>(?:[\w-]+[._])?(?:{_SECRET_WORDS_ALT}))(?P<kq>[\"']?)"
     r"(?P<sep>\s*(?:=>|[:=])\s*)"
@@ -123,7 +116,7 @@ def redact_stderr_secrets(text: Optional[str]) -> Optional[str]:
 
     def _kv_sub(m: re.Match) -> str:
         key, value = m.group("key"), m.group("value")
-        if not _is_secret_key(key, separators=(".", "_")):
+        if not _is_secret_key(key):
             return m.group(0)
         quote = value[0] if value[:1] in ("'", '"') and len(value) >= 2 else ""
         inner = value[1:-1] if quote else value
