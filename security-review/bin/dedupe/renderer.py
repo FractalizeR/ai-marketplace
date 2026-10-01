@@ -25,6 +25,7 @@ from .models import (
     hardening_precondition_keys,
     normalize_discovered_via,
 )
+from .redact import Redactor
 from .reflow import reflow_markdown
 
 
@@ -694,6 +695,7 @@ def render_summary(
     unmatched_needs_validation: list[NeedsValidation] | None = None,
     unmatched_hardening: list[HardeningNote] | None = None,
     run_info=None,
+    redacted_values: int = 0,
 ) -> str:
     total_counted = len(merged) + len(manual)
     by_sev: dict[str, int] = {}
@@ -764,6 +766,12 @@ def render_summary(
         lines.append(
             f"- Hardening notes carrying a precondition key: {hardening_with_precondition} "
             f"{FLAG_HARDENING_WITH_PRECONDITION} — re-check each as confirmed or needs_validation"
+        )
+
+    if redacted_values:
+        lines.append(
+            f"- Secret values redacted from worker output: {redacted_values} "
+            "(shown as `<redacted>`; the wave files still hold them)"
         )
 
     # Dedup-quality stat: aggregate counts of heuristic flags across both
@@ -860,6 +868,7 @@ def render_report(
     unmatched_hardening: list[HardeningNote] | None = None,
     resolutions: dict | None = None,
     run_info=None,
+    redacted_values: int = 0,
 ) -> str:
     """Legacy single-file report (all findings inline).
 
@@ -878,6 +887,7 @@ def render_report(
         unmatched_needs_validation=unmatched_needs_validation,
         unmatched_hardening=unmatched_hardening,
         run_info=run_info,
+        redacted_values=redacted_values,
     )]
     out.append("## Findings")
     out.append("")
@@ -936,6 +946,7 @@ def render_index_report(
     unmatched_hardening: list[HardeningNote] | None = None,
     resolutions: dict | None = None,
     run_info=None,
+    redacted_values: int = 0,
 ) -> str:
     """Executive summary + index table linking to per-family detail files.
 
@@ -966,6 +977,7 @@ def render_index_report(
             unmatched_needs_validation=unmatched_needs_validation,
             unmatched_hardening=unmatched_hardening,
             run_info=run_info,
+            redacted_values=redacted_values,
         )
     ]
     out.append("## Findings by category")
@@ -1056,7 +1068,10 @@ def render_manual_review_file(manual: list[MergedFinding], *, resolutions: dict 
 # ---------------------------------------------------------------------------
 
 
-def _write_reflowed(path: Path, text: str) -> None:
+def _write_reflowed(path: Path, text: str, redactor: Redactor | None = None) -> None:
+    # Before reflow: wrapping can split a `key: value` pair across lines.
+    if redactor is not None:
+        text = redactor.redact(text)
     path.write_text(reflow_markdown(text), encoding="utf-8")
 
 
@@ -1075,6 +1090,7 @@ def write_split_report(
     unmatched_hardening: list[HardeningNote] | None = None,
     resolutions: dict | None = None,
     run_info=None,
+    redactor: Redactor | None = None,
 ) -> list[Path]:
     """Write index + per-family detail files. Returns list of written paths."""
     details_dir.mkdir(parents=True, exist_ok=True)
@@ -1094,7 +1110,9 @@ def write_split_report(
             unmatched_hardening=unmatched_hardening,
             run_info=run_info,
             resolutions=resolutions,
+            redacted_values=redactor.count if redactor is not None else 0,
         ),
+        redactor,
     )
     written.append(output_path)
 
@@ -1102,12 +1120,12 @@ def write_split_report(
     for family, group in sorted(groups.items()):
         slug = _family_slug(family)
         detail_path = details_dir / f"{slug}.md"
-        _write_reflowed(detail_path, render_family_detail(family, group, resolutions=resolutions))
+        _write_reflowed(detail_path, render_family_detail(family, group, resolutions=resolutions), redactor)
         written.append(detail_path)
 
     if manual:
         mr_path = details_dir / "manual_review.md"
-        _write_reflowed(mr_path, render_manual_review_file(manual, resolutions=resolutions))
+        _write_reflowed(mr_path, render_manual_review_file(manual, resolutions=resolutions), redactor)
         written.append(mr_path)
 
     return written

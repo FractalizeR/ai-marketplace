@@ -163,7 +163,7 @@ The second example carries no `refute_file`/`refute_line` — those two keys are
     "observation_reason": "artifact_not_deployed"
   }
   ```
-- Secrets: never write a secret value (key, token, password, a DSN with embedded credentials) into the unit file, the sidecar, or your response — name the variable and `file:line` only. If you need to argue it's a live value and not a placeholder, cite its length or prefix shape, never the value itself.
+- Secrets: never write a secret value (key, token, password, a DSN with embedded credentials) into the unit file, the sidecar, or your RETURN — name the key and `file:line`, and write `<redacted>` where the value would stand, including in quoted code. A `<redacted>` in your bundle stays `<redacted>`; never fill it in from the code. If you need to argue it's a live value and not a placeholder, cite its length or prefix shape, never the value itself.
 
 ## PROHIBITIONS (hard)
 

@@ -42,10 +42,17 @@ import json
 from pathlib import Path
 
 from .models import Finding, HardeningNote, MergedFinding, NeedsValidation
+from .redact import Redactor
 
 SCHEMA_VERSION = 1
 
 FINDINGS_JSON_NAME = "findings.json"
+
+# Identity fields a consumer joins on; redaction must never rewrite them.
+_REDACTION_EXEMPT_KEYS = frozenset({
+    "verdict", "sink_hash", "primary_sink_hash", "matched_to", "is_primary",
+    "review_bucket", "sink_file", "sink_line", "source_file", "slice_id",
+})
 
 
 def _confirmed_entry(
@@ -141,6 +148,7 @@ def build_findings_export(
     unmatched_needs_validation: list[NeedsValidation],
     unmatched_hardening: list[HardeningNote],
     run_info=None,
+    redactor: Redactor | None = None,
 ) -> dict:
     """Build the `findings.json` payload as a plain dict (json-serializable).
 
@@ -178,6 +186,12 @@ def build_findings_export(
     for hn in sorted(unmatched_hardening, key=lambda x: (x.source_file, x.sink_file, x.sink_line)):
         hardening.append(_hardening_entry(hn, matched_to=None))
 
+    if redactor is not None:
+        confirmed, needs_validation, hardening = (
+            redactor.redact_json(rows, _REDACTION_EXEMPT_KEYS)
+            for rows in (confirmed, needs_validation, hardening)
+        )
+
     payload = {"schema_version": SCHEMA_VERSION}
     # Additive, so schema_version stays: consumers read only the three lists.
     # It comes from the run snapshot file, keeping rule 2 (no run-to-run drift).
@@ -196,13 +210,15 @@ def write_findings_json(
     unmatched_needs_validation: list[NeedsValidation],
     unmatched_hardening: list[HardeningNote],
     run_info=None,
+    redactor: Redactor | None = None,
 ) -> Path:
     """Write the public contract to `<review_root>/findings.json` and return
     its path. Overwrites unconditionally, same idempotency convention as
     `recon_inventory.py`/`dedupe_findings.py`'s other outputs (CLAUDE.md:
     "Idempotency in recon and dedup" — no append-only side effects)."""
     payload = build_findings_export(
-        merged, manual, unmatched_needs_validation, unmatched_hardening, run_info=run_info
+        merged, manual, unmatched_needs_validation, unmatched_hardening,
+        run_info=run_info, redactor=redactor,
     )
     out_path = Path(review_root) / FINDINGS_JSON_NAME
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

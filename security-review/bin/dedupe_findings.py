@@ -40,6 +40,7 @@ from dedupe.export import FINDINGS_JSON_NAME, SCHEMA_VERSION as FINDINGS_SCHEMA_
 from dedupe.models import FLAG_PARSE_FAILED  # noqa: E402
 from dedupe.parser import parse_wave  # noqa: E402
 from dedupe.pipeline import attach_side_records, dedupe  # noqa: E402
+from dedupe.redact import Redactor  # noqa: E402
 from dedupe.renderer import _write_reflowed, render_report, write_split_report  # noqa: E402
 import run_info  # noqa: E402
 import validate_context as _vc  # noqa: E402
@@ -486,6 +487,10 @@ def main(argv: list[str] | None = None) -> int:
         all_needs_validation.extend(wave.needs_validation)
         all_hardening.extend(wave.hardening)
 
+    # Harvest over every parsed record: a value may sit next to its key in one
+    # record and appear bare in another.
+    redactor = Redactor.from_records(all_findings + all_needs_validation + all_hardening)
+
     merged, manual = dedupe(all_findings)
     parse_failed_count = sum(1 for m in manual if FLAG_PARSE_FAILED in m.flags)
 
@@ -543,13 +548,16 @@ def main(argv: list[str] | None = None) -> int:
                 unmatched_hardening=side_records.unmatched_hardening,
                 resolutions=render_resolutions,
                 run_info=run,
+                redacted_values=redactor.count,
             ),
+            redactor,
         )
         write_findings_json(
             review_root, merged, manual,
             side_records.unmatched_needs_validation,
             side_records.unmatched_hardening,
             run_info=run,
+            redactor=redactor,
         )
         if state_usable:
             save_state(review_root, resolutions=new_resolutions)
@@ -574,12 +582,14 @@ def main(argv: list[str] | None = None) -> int:
         unmatched_hardening=side_records.unmatched_hardening,
         resolutions=render_resolutions,
         run_info=run,
+        redactor=redactor,
     )
     write_findings_json(
         review_root, merged, manual,
         side_records.unmatched_needs_validation,
         side_records.unmatched_hardening,
         run_info=run,
+        redactor=redactor,
     )
     if state_usable:
         save_state(review_root, resolutions=new_resolutions)
