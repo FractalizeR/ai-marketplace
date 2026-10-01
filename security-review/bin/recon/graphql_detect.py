@@ -175,10 +175,15 @@ _RESOLVE_INFO_REF = (
     r"GraphQL\\(?:\{[^}]*)?Type\\(?:\{[^}]*)?Definition\\(?:\{[^}]*)?ResolveInfo"
 )
 
+# `use GraphQL\Type\Definition as Gql;` (also `GraphQL\Type`, `GraphQL`): a
+# namespace alias that reaches `ResolveInfo` as `Gql\ResolveInfo`.
+_NS_ALIAS_REF = r"\buse\s+\\?GraphQL(?:\\Type(?:\\Definition)?)?\s+as\s+[A-Za-z_]\w*\s*;"
+
 # Any reference to a resolver-facing GraphQL symbol. Recipes reuse it as the
 # sanity probe's `content_filter`, so it must stay a plain `re` pattern string.
 GRAPHQL_SYMBOL_RE: str = (
     _RESOLVE_INFO_REF
+    + "|" + _NS_ALIAS_REF
     + r"|Overblog\\GraphQLBundle"
     + r"|ApiPlatform\\GraphQl\\Resolver"
 )
@@ -189,6 +194,10 @@ _RESOLVE_INFO_FQN_RX = re.compile(_RESOLVE_INFO_REF + r"\b")
 _RESOLVE_INFO_ALIAS_RX = re.compile(
     r"\buse\s+\\?GraphQL\\Type\\Definition\\ResolveInfo\s+as\s+([A-Za-z_]\w*)\s*;"
 )
+_NS_ALIAS_RX = re.compile(
+    r"\buse\s+\\?GraphQL((?:\\Type(?:\\Definition)?)?)\s+as\s+([A-Za-z_]\w*)\s*;"
+)
+_NS_TAIL = {"": r"\Type\Definition", r"\Type": r"\Definition", r"\Type\Definition": ""}
 _RESOLVE_KEY_RX = re.compile(r"""['"]resolve(?:Field)?['"]\s*=>""")
 # A typed parameter inside a `function`/`fn` parameter list (one level of
 # nested parentheses for defaults such as `array $x = array()`).
@@ -229,12 +238,22 @@ def _typed_param_rx(names: tuple[str, ...]) -> re.Pattern[str]:
 _RESOLVE_INFO_PARAM_RX = _typed_param_rx(("ResolveInfo",))
 
 
+def _namespace_alias_refs(text: str) -> tuple[str, ...]:
+    """Alias-qualified `ResolveInfo` names, e.g. `Gql\\ResolveInfo`."""
+    return tuple(
+        alias + _NS_TAIL[ns] + "\\ResolveInfo" for ns, alias in _NS_ALIAS_RX.findall(text)
+    )
+
+
 def _has_webonyx_signature(text: str) -> bool:
-    if not _RESOLVE_INFO_FQN_RX.search(text):
+    ns_refs = _namespace_alias_refs(text)
+    if not _RESOLVE_INFO_FQN_RX.search(text) and not any(
+        re.search(r"(?<![\w\\])" + re.escape(r) + r"\b", text) for r in ns_refs
+    ):
         return False
     if _RESOLVE_KEY_RX.search(text):
         return True
-    aliases = tuple(_RESOLVE_INFO_ALIAS_RX.findall(text))
+    aliases = (*_RESOLVE_INFO_ALIAS_RX.findall(text), *ns_refs)
     typed = _typed_param_rx(("ResolveInfo", *aliases)) if aliases else _RESOLVE_INFO_PARAM_RX
     return any(typed.search(params) for params in _PARAM_LIST_RX.findall(text))
 

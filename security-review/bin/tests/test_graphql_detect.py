@@ -287,6 +287,60 @@ class ResolverRuleTests(unittest.TestCase):
         self.assertEqual(_scan_fixture(), self.scan)
 
 
+class NamespaceAliasTests(unittest.TestCase):
+    """`use GraphQL\\Type\\Definition as Gql;` + `Gql\\ResolveInfo $info` (synthetic code)."""
+
+    @staticmethod
+    def _php(use_line: str, param_type: str) -> str:
+        return (
+            "<?php\nnamespace Acme\\Shop;\n" + use_line + "\n"
+            "final class ProductResolver {\n"
+            "    public function resolve($root, array $args, " + param_type + " $info) {}\n}\n"
+        )
+
+    def _scan(self, files: dict[str, str]) -> ResolverScan:
+        root = _make_project({}, files=files)
+        self.addCleanup(shutil.rmtree, root, True)
+        return discover_resolvers(root, ("src", "app"), exclude=(), library=None)
+
+    def test_namespace_alias_outside_convention_dirs(self):
+        scan = self._scan({"src/Shop/ProductResolver.php": self._php(
+            "use GraphQL\\Type\\Definition as Gql;", "Gql\\ResolveInfo")})
+        self.assertEqual(_rules(scan), {"src/Shop/ProductResolver.php": "webonyx_signature"})
+        self.assertEqual(scan.symbol_files, ["src/Shop/ProductResolver.php"])
+
+    def test_namespace_alias_inside_convention_dir(self):
+        rel = "app/GraphQL/Queries/ProductResolver.php"
+        root = _make_project({}, files={rel: self._php(
+            "use GraphQL\\Type\\Definition as Gql;", "Gql\\ResolveInfo")})
+        self.addCleanup(shutil.rmtree, root, True)
+        scan = discover_resolvers(root, ("app",), exclude=(), library="lighthouse")
+        self.assertEqual(_rules(scan), {rel: "webonyx_signature"})
+
+    def test_parent_namespace_aliases(self):
+        for use_line, param in (
+            ("use GraphQL\\Type as T;", "T\\Definition\\ResolveInfo"),
+            ("use GraphQL as G;", "G\\Type\\Definition\\ResolveInfo"),
+        ):
+            with self.subTest(use_line=use_line):
+                scan = self._scan({"src/Shop/ProductResolver.php": self._php(use_line, param)})
+                self.assertEqual(_rules(scan), {"src/Shop/ProductResolver.php": "webonyx_signature"})
+                self.assertTrue(re.search(GRAPHQL_SYMBOL_RE, self._php(use_line, param)))
+
+    def test_unrelated_definition_alias_is_not_a_resolver(self):
+        text = self._php("use Acme\\Schema\\Definition as Gql;", "Gql\\ResolveInfo")
+        scan = self._scan({"src/Shop/ProductResolver.php": text})
+        self.assertEqual(scan.items, [])
+        self.assertEqual(scan.symbol_files, [])
+        self.assertIsNone(re.search(GRAPHQL_SYMBOL_RE, text))
+
+    def test_alias_import_without_resolve_info_use_is_symbol_only(self):
+        text = "<?php\nuse GraphQL\\Type\\Definition as Gql;\nfinal class X { public Gql\\ObjectType $t; }\n"
+        scan = self._scan({"src/Shop/X.php": text})
+        self.assertEqual(scan.items, [])
+        self.assertEqual(scan.symbol_files, ["src/Shop/X.php"])
+
+
 class ResolverScanScopeTests(unittest.TestCase):
     def test_default_exclusions_and_hidden_dirs(self):
         scan = _scan_fixture()
