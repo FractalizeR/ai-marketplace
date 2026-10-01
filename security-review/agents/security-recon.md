@@ -39,7 +39,7 @@ If at least one required argument (`<project_root>`, `<review_root>`) is not pas
 3. **Do NOT grep across the whole project.** Long lists you receive from `data.candidates` of `pending_enrichment` sections (the recipe collected them with a cap). Bounded Grep on a specific file/directory — allowed. Project-wide grep across all of src/ — not allowed.
 4. **Do NOT enumerate >50 objects in a single response to the orchestrator.** If it seems you need to — that's a signal the utility failed; return an error, do not try to "re-assemble" manually.
 5. **Do NOT read `<review_root>/CONTEXT.md` in full after the first pass.** Edit accepts narrow old_string/new_string and works on large files without reading the whole content. Full Read — only once at step 4 (finding pending sections).
-6. **Do NOT copy secret values (passwords, secrets, keys, DSN credentials) from config files into CONTEXT.md.** Write `<redacted>` in their place.
+6. **Do NOT copy secret values (passwords, secrets, keys, tokens, DSN credentials) into CONTEXT.md** — not from config files, not from source files, not from a value you Read at a candidate's `line`. Write `<redacted>` where a `data` field would otherwise hold a value. A classified hardcoded secret is recorded by `file`, `line` and `key` only: never write its `snippet`, its value or a fragment of it.
 
 ## ALGORITHM — 8 STEPS
 
@@ -91,7 +91,7 @@ In the read content find all blocks with `status: pending_enrichment`. Each such
 <!-- enrichment_marker: <section_id>__pending__<hash4> -->
 ```
 
-The list is usually short (1–4 sections). Pending sections are always **core** sections; which ones depends on the recipe (Symfony: `secrets`, `auth_layer`; a generic/stub recipe may mark more). `recon_bags` sections (`firewalls`, `trusted_config`, `messenger_transports`, `twig_overrides`, `routes_authz_matrix`) share one fence and are never pending — the utility writes them directly as `ok`/`partial`/`unknown`/`none`. Do not look for enrichment markers inside `recon_bags`.
+The list is usually short (1–4 sections). Pending sections are always **core** sections; which ones depends on the recipe (Symfony: `secrets`, `auth_layer`; a generic/stub recipe may mark more). `recon_bags` sections (`firewalls`, `trusted_config`, `messenger_transports`, `twig_overrides`, `routes_authz_matrix`, `authenticators`, `graphql_resolvers`) share one fence and are never pending — the utility writes them directly as `ok`/`partial`/`unknown`/`none`. Do not look for enrichment markers inside `recon_bags`.
 
 For each pending section remember:
 
@@ -119,9 +119,10 @@ Do not grep across the whole project, do not read a file in full — **except** 
 
 - `old_string` **must** start with the line `<!-- enrichment_marker: <section_id>__pending__<hash4> -->` (it is globally unique — guaranteed match) and end with the closing ```` ``` ```` of that section's block, inclusive. Including the preceding `<!-- section_id: ... -->` is not required.
 - `new_string` **must** replace `pending` with `done` in the marker: `<!-- enrichment_marker: <section_id>__done__<hash4> -->`.
-- `new_string` contains the updated yaml block: `status: ok` (or `unknown`/`none` if no data) + `items:`/`data:` per this section's schema. The `source_files` field is mandatory for scalar sections (except tool_versions); keep it if it was there.
+- `new_string` contains the updated yaml block: `status: ok` (or `unknown`/`none` if no data) + `items:` for a list section or `data:` for a scalar section, per this section's schema. Never add an `items` key to a scalar section (`secrets`, `auth_layer`, …). The `source_files` field is mandatory for scalar sections (except tool_versions); keep it if it was there.
+- For `secrets`: write the classified entries to `data.hardcoded_secrets` as {file, line, key, is_real_secret, severity, sink_kind, note} without `snippet` or the value, add the file of each real secret to `source_files`, and do not add an `items` key. Set `data.hardcoded_secret_count` to the number of entries with `is_real_secret: true`. `severity` is `info`, `medium` or `critical`; `sink_kind` is `hardcoded_secret` for a real secret in code or config.
 - Remove the `enrichment_hint` field from the new yaml (it was needed only for the placeholder).
-- Remove the `data.candidates` / `data.evidence_files` field (both were input for you; final output — `items:` or `data:` with schema keys). Keep `source_files`.
+- Remove the `data.candidates` / `data.evidence_files` field (both were input for you; final output — `items:` or `data:` with schema keys). Keep `source_files` and every path already in it.
 - Do NOT touch the `<!-- section_id: ... -->` line (it remains unchanged above).
 
 **5.4. Idempotency.** If the agent is re-run on an already-processed file — Edit will fail with `old_string not found` (marker already `done`). This is normal; skip the section and continue.
@@ -138,8 +139,8 @@ python3 ${CLAUDE_PLUGIN_ROOT}/bin/validate_context.py --review-root <review_root
 
 `--sanity` runs recipe-driven probes (checks filesystem coverage against the collected inventory). It exits non-zero **only** when CONTEXT.md is structurally invalid; every coverage finding is a `WARNING:` line.
 
-- `exit 0` with a `sanity[<probe>]: N declared file(s) not on disk: <preview>` warning — go to step 7 **once** (a hallucinated path is Edit-fixable).
-- `exit 0` otherwise — done, go to step 8.
+- `exit 0` with at least one Edit-fixable `WARNING:` line — a line containing `declared file(s) not on disk` (prefixed `sanity[files]:` or `sanity[<probe>]:`), `scalar section carries 'items'` or `carries 'snippet'` — go to step 7 **once**.
+- `exit 0` with none of these warnings — done, go to step 8, whatever other warnings it printed.
 - `exit 1` (`ERROR: ...`) — go to step 7.
 
 ### Step 7. Targeted fix via Edit
@@ -151,11 +152,15 @@ Read each `ERROR:` line. Typical errors:
 - `list-type section with status=ok requires 'items'` → add `items: [...]` or change status.
 - `scalar-type section with status=ok requires 'data'` → add `data: {...}` or change status.
 
-And the one Edit-fixable warning:
+And the Edit-fixable warnings:
 
-- `sanity[<probe>]: N declared file(s) not on disk: <preview>` — a hallucinated file path in some item. This is a recipe bug (or yours, if you added something). Edit the needed section, remove the non-existent paths. One attempt: if the warning is still there after the re-run, leave it and go to step 8.
+- `declared file(s) not on disk` — `sanity[files]: N declared file(s) not on disk: <file> (<section path>), …` or `sanity[<probe>]: N declared file(s) not on disk: <preview>`: a path that does not exist under `<project_root>`. Edit the named section and remove each listed path — from `source_files`, or the item whose `file` it is. Do not replace it with a guessed path.
+- `scalar section carries 'items'` — `Section '<id>': scalar section carries 'items' — move them into <target>`: Edit that section, move what `items` holds into `<target>` (for `secrets`: into `data.hardcoded_secrets` with the step 5.3 keys, without `snippet` or the value, and add the file of each real secret to `source_files`), then delete the `items` key.
+- `carries 'snippet'` — `Section 'secrets': hardcoded secret entry carries 'snippet' — …`: Edit `secrets` and delete the `snippet` key from every entry of `data.hardcoded_secrets` (and of `items`, if present). Write nothing in its place — no value, no paraphrase of it.
 
-Every other sanity warning is **not yours to fix** and never a reason to fail: coverage gaps (`declared X of Y filesystem matches`), `sanity[extractor]: … extractor_failed: …`, `sanity[config]: … not interpreted — config_uninterpreted: …`, a list section left in `pending_enrichment`. No Edit creates the missing files or re-runs the extractor. The orchestrator records these gaps in `recon_gaps.json` and routes their files to a worker: the focused wave that already carries a file, else the WGAP follow-up wave.
+One attempt for these warnings: if one is still there after the re-run, leave it and go to step 8.
+
+Every other sanity warning is **not yours to fix** and never a reason to fail: coverage gaps (`declared X of Y filesystem matches`), `sanity[entry_files]: …` (entry items without a source file, routes handled by service ids), `sanity[extractor]: … extractor_failed: …`, `sanity[config]: … not interpreted — config_uninterpreted: …`, a list section left in `pending_enrichment`. No Edit creates the missing files or re-runs the extractor. The orchestrator records these gaps in `recon_gaps.json` and routes their files to a worker: the focused wave that already carries a file, else the WGAP follow-up wave.
 
 After each Edit — re-run step 6. **Maximum 3 fix loop attempts** for `ERROR:` lines.
 
@@ -187,28 +192,24 @@ The utility emitted:
 
 ```yaml
 status: pending_enrichment
-enrichment_hint: "Static recipe collected 2 candidate hardcoded-secret matches (cap=50). Classify each in `candidates`: is_real_secret yes/no, severity (info/medium/critical), sink_kind. Promote real secrets into items with status=ok."
+enrichment_hint: "Static recipe collected 1 candidate hardcoded-secret matches (cap=50). Classify each in `candidates`: is_real_secret yes/no, severity (info/medium/critical), sink_kind. Credential values in `snippet` are masked as `<redacted:N>` (N = length); Read the file at `line` when classifying needs the value itself. Write the classified entries to `data.hardcoded_secrets` as {file, line, key, is_real_secret, severity, sink_kind, note} without `snippet` or the value, add the file of each real secret to `source_files`, and do not add an `items` key. The committed .env and the security config files are already listed in source_files."
 data:
   app_secret_in_repo: false
-  hardcoded_secret_count: 2
+  hardcoded_secret_count: 1
   candidates:
-    - file: src/Controller/AuthController.php
-      line: 19
-      snippet: "'token' => 'placeholder',"
-      regex_match: key_value_pair
-    - file: src/Controller/AuthController.php
-      line: 41
-      snippet: "return $this->json(['token' => 'placeholder-refreshed']);"
+    - file: config/packages/acme_payment.yaml
+      line: 4
+      snippet: "api_key: '<redacted:32>'"
       regex_match: key_value_pair
   password_hasher: auto
-  dotenv_committed: false
+  dotenv_committed: true
 source_files:
   - .env
   - config/packages/security.yaml
 ```
 ````
 
-You do a Read around `src/Controller/AuthController.php:19` and `:41` — both snippets are clearly test placeholder tokens, not real secrets. Edit:
+You do a Read around `config/packages/acme_payment.yaml:4` — the key holds a 32-character literal, not an `%env(...)%` reference: a real secret. Edit:
 
 - `old_string`: from the line `<!-- enrichment_marker: secrets__pending__20e8cdb5 -->` to the closing ```` ``` ```` of the block (inclusive).
 - `new_string`:
@@ -220,17 +221,25 @@ You do a Read around `src/Controller/AuthController.php:19` and `:41` — both s
 status: ok
 data:
   app_secret_in_repo: false
-  hardcoded_secret_count: 0
+  hardcoded_secret_count: 1
+  hardcoded_secrets:
+    - file: config/packages/acme_payment.yaml
+      line: 4
+      key: acme_payment.api_key
+      is_real_secret: true
+      severity: critical
+      sink_kind: hardcoded_secret
+      note: "literal API key in bundle config instead of %env()%"
   password_hasher: auto
-  dotenv_committed: false
-items: []
+  dotenv_committed: true
 source_files:
   - .env
   - config/packages/security.yaml
+  - config/packages/acme_payment.yaml
 ```
 ````
 
-Marker flipped to `done`. `enrichment_hint` removed. `candidates` removed. Final shape — schema-conformant. The line `<!-- section_id: secrets -->` (above the marker) is not in old/new — remains unchanged.
+Marker flipped to `done`. `enrichment_hint` removed. `candidates` removed; the classified entry carries no `snippet` and no value. The file of the real secret appended to `source_files`. No `items` key. The line `<!-- section_id: secrets -->` (above the marker) is not in old/new — remains unchanged.
 
 ## WHAT IF THE UTILITY EMITTED `recon_confidence: low` OR AN ALMOST EMPTY INVENTORY
 
