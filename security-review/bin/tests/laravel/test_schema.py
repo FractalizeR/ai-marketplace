@@ -65,6 +65,14 @@ class FrameworkSpecificSchemaWave2ETests(unittest.TestCase):
         self.assertEqual(spec.data_keys, frozenset({"octane", "octane_server"}))
 
 
+class GraphqlResolversSchemaTests(unittest.TestCase):
+    def test_graphql_resolvers_is_optional_list_of_file_and_rule(self):
+        spec = laravel.RECON_BAGS_SCHEMA["stack"]["laravel"]["graphql_resolvers"]
+        self.assertEqual(spec.shape, "list")
+        self.assertEqual(spec.item_keys, frozenset({"file", "rule"}))
+        self.assertFalse(spec.required)
+
+
 class FutureKeysAllowlistConsistencyTests(unittest.TestCase):
     """Allowlist FUTURE_FRAMEWORK_KEYS_3_4 must be EMPTY after Wave 2.5.
 

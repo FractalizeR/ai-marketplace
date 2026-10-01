@@ -21,11 +21,13 @@ build_inventory pipeline:
 6. serialization / file_operations / http_clients — grep over app/ with Laravel-aware
    patterns (Crypt::decrypt, Storage facade, Http facade, Guzzle, curl_init).
 7. secrets         — bounded credential-prefix scan over app/ + config/*.php; .env in
-   source_files. Status remains pending_enrichment so worker classifies candidates.
+   source_files. Status remains pending_enrichment so the recon agent classifies
+   candidates into data.hardcoded_secrets.
 8. fintech_markers — composer-dep substring match + bcmath/Stripe/PayPal grep markers.
 9. frontend_assets — vite/webpack/Inertia detection.
 10. recon_bags.stack.laravel.*: policies, service_providers, middleware_groups,
-    form_requests, graphql_layer (when GraphQL library detected).
+    form_requests, graphql_layer (when GraphQL library detected), graphql_resolvers
+    (always; resolver files found by content).
 """
 
 from __future__ import annotations
@@ -43,7 +45,12 @@ from recon.types import (
     SanityProbe,
     StackMatch,
 )
-from recon.graphql_detect import detect_graphql
+from recon.graphql_detect import (
+    GRAPHQL_SYMBOL_RE,
+    detect_graphql,
+    discover_resolvers,
+    resolvers_payload,
+)
 from recon.recipes._shared import expand_provider_implications
 from recon.recipes.jwt_generic_detect import detect_jwt_generic
 from recon.recipes.oauth_oidc_detect import detect_oauth_oidc
@@ -95,6 +102,11 @@ RECON_BAGS_SCHEMA: dict[str, dict[str, dict[str, SectionSpec]]] = {
             "graphql_layer": SectionSpec(
                 shape="scalar",
                 data_keys=frozenset({"library_name", "schema_files", "resolvers_dir"}),
+                required=False,
+            ),
+            "graphql_resolvers": SectionSpec(
+                shape="list",
+                item_keys=frozenset({"file", "rule"}),
                 required=False,
             ),
             # 3.4.0 Wave 2-E: routes/authz cross-product matrix.
@@ -256,6 +268,12 @@ def sanity_probes() -> list[SanityProbe]:
                 "database/migrations/**/*.php",
             ],
             label="laravel.sensitive_columns",
+        ),
+        SanityProbe(
+            section_path="recon_bags.stack.laravel.graphql_resolvers",
+            glob_patterns=[f"{root}/**/*.php" for root in SOURCE_ROOTS],
+            label="GraphQL resolvers",
+            content_filter=GRAPHQL_SYMBOL_RE,
         ),
         # runtime — composer.json is guaranteed; no sanity probe needed.
     ]
@@ -443,17 +461,111 @@ def collect_authz_usage(
 # Hardcoded-secret candidate scanner — same regex set as symfony.py for
 # consistent cross-stack reporting.
 _SECRET_CRED_REGEXES = [
-    (re.compile(r"sk_live_[A-Za-z0-9_-]{8,}"), "stripe_live_key"),
-    (re.compile(r"sk_test_[A-Za-z0-9_-]{8,}"), "stripe_test_key"),
-    (re.compile(r"AIza[A-Za-z0-9_-]{20,}"), "google_api_key"),
-    (re.compile(r"AKIA[A-Z0-9]{16}"), "aws_access_key"),
-    (re.compile(r"\bxox[bpoa]-[A-Za-z0-9-]{10,}"), "slack_token"),
+    (re.compile(r"sk_live_(?P<value>[A-Za-z0-9_-]{8,})"), "stripe_live_key"),
+    (re.compile(r"sk_test_(?P<value>[A-Za-z0-9_-]{8,})"), "stripe_test_key"),
+    (re.compile(r"AIza(?P<value>[A-Za-z0-9_-]{20,})"), "google_api_key"),
+    (re.compile(r"AKIA(?P<value>[A-Z0-9]{16})"), "aws_access_key"),
+    (re.compile(r"\bxox[bpoa]-(?P<value>[A-Za-z0-9-]{10,})"), "slack_token"),
 ]
 _SECRET_REGEXES = _SECRET_CRED_REGEXES + [
-    (re.compile(r"['\"](?:api_?key|secret|password|token)['\"]\s*=>\s*['\"][^'\"]{8,}['\"]"),
-     "key_value_pair"),
+    (re.compile(
+        r"['\"](?:api_?key|secret|password|token)['\"]\s*=>\s*['\"](?P<value>[^'\"]{8,})['\"]"
+    ), "key_value_pair"),
 ]
 _SECRETS_CANDIDATES_CAP = 50
+
+
+# Snippet masking — the same `<redacted:N>` contract as the Symfony recipe; keep
+# the two in step. A candidate line reaches the recon agent, whose job is to
+# tell a real secret from a placeholder — so values that carry that signal
+# stay visible, and every credential-shaped value on the line is masked:
+#   masked    — vendor-key tails (a known vendor prefix such as `sk_live_`
+#               is kept in front of any masked value); whole URL userinfo
+#               (`scheme://<redacted:N>@host`); the value after a secret-like
+#               key (`=>`, `:`, `=`), the argument of a
+#               `->set*Password|Secret|Token|Key(…)` call, and any other quoted
+#               literal of ≥ 20 token characters mixing letters and digits.
+#   visible   — empty values, obvious placeholders (whole value: `changeme`,
+#               `secret`, `xxx`, `<…>`, `***`, `your_…`, …) and unquoted code
+#               (`$var`, `env(...)` and other calls, `Class::CONST`, CONSTANT,
+#               literals).
+# Unlike Symfony there are no lookalike keys: Laravel has no option names such
+# as `csrf_token` whose values are ids, so every secret-word key is masked.
+_SNIPPET_KEY_RE = re.compile(
+    r"(?i)(?<![\w-])(?P<qk>['\"]?)(?P<key>[\w.-]*?"
+    r"(?:api_?key|secret(?:_?key)?|access_?key|auth_?key|signing_?key|encryption_?key"
+    r"|private_?key|password|passphrase|passwd|pwd|token|dsn|credentials?))"
+    r"(?P=qk)(?P<sep>\s*(?:=>|:|=)\s*)"
+    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;)\]}{]+)"
+)
+_SNIPPET_SETTER_RE = re.compile(
+    r"(?i)->set\w*(?:password|secret|token|key|credential)\w*\(\s*(?P<value>\"[^\"]*\"|'[^']*')"
+)
+_SNIPPET_LONG_LITERAL_RE = re.compile(r"(?P<q>['\"])(?P<inner>[A-Za-z0-9+/_=.\-]{20,})(?P=q)")
+_SNIPPET_USERINFO_RE = re.compile(r"(?i)[a-z][a-z0-9+.-]*://(?P<userinfo>[^@/\s'\"]+)@")
+# Letters only, so `todo-set-real-one-2024` or `example9f8e` are NOT
+# placeholders and get masked.
+_SNIPPET_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:change[-_ ]?me(?:[-_ ][a-z]+){0,3}|secret|password|passwd|x{3,}|todo|tbd|dummy"
+    r"|example|placeholder|null|none|true|false|your[-_][a-z_-]{1,24})"
+)
+_SNIPPET_DECORATED_PLACEHOLDER_RE = re.compile(r"\*+|<[^<>]*>|~|\.{3}")
+# Kept in front of a masked span: it names the credential type for the classifier.
+_SNIPPET_VENDOR_PREFIX_RE = re.compile(r"sk_live_|sk_test_|AIza|AKIA|xox[bpoa]-|ghp_|gho_|github_pat_|glpat-|SG\.")
+_SNIPPET_CODE_RE = re.compile(r"^(?:\$|[\w\\]+\s*\(|[\w\\]+::|[A-Z_][A-Z0-9_]*$|\d+$)|->|\(")
+
+
+def _snippet_value_visible(value: str, *, quoted: bool) -> bool:
+    inner = value.strip()
+    if not inner:
+        return True
+    if _SNIPPET_DECORATED_PLACEHOLDER_RE.fullmatch(inner):
+        return True
+    core = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", inner)
+    if core and _SNIPPET_PLACEHOLDER_RE.fullmatch(core):
+        return True
+    return not quoted and bool(_SNIPPET_CODE_RE.search(inner))
+
+
+def _mask_secret_snippet(line: str) -> str:
+    spans: list[tuple[int, int]] = []
+
+    def add_value(m: re.Match, group: str = "value") -> None:
+        start, end = m.span(group)
+        value = line[start:end]
+        if value[:1] in ("'", '"') and len(value) >= 2 and value[-1] == value[0]:
+            start, end, quoted = start + 1, end - 1, True
+        else:
+            quoted = False
+        if not _snippet_value_visible(line[start:end], quoted=quoted):
+            spans.append((start, end))
+
+    for pat, _ in _SECRET_REGEXES:
+        spans.extend(m.span("value") for m in pat.finditer(line))
+    for m in _SNIPPET_USERINFO_RE.finditer(line):
+        spans.append(m.span("userinfo"))
+    for m in _SNIPPET_KEY_RE.finditer(line):
+        add_value(m)
+    for m in _SNIPPET_SETTER_RE.finditer(line):
+        add_value(m)
+    for m in _SNIPPET_LONG_LITERAL_RE.finditer(line):
+        inner = m.group("inner")
+        if re.search(r"\d", inner) and re.search(r"[A-Za-z]", inner):
+            add_value(m, "inner")
+
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        prefix = _SNIPPET_VENDOR_PREFIX_RE.match(line, start)
+        if prefix and prefix.end() < end:
+            start = prefix.end()
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    out = line
+    for start, end in reversed(merged):
+        out = f"{out[:start]}<redacted:{end - start}>{out[end:]}"
+    return out
 
 
 def _scan_secrets_in_files(
@@ -479,7 +591,7 @@ def _scan_secrets_in_files(
                 candidates.append({
                     "file": rel,
                     "line": lineno,
-                    "snippet": line.strip()[:120],
+                    "snippet": _mask_secret_snippet(line.strip())[:120],
                     "regex_match": label,
                 })
                 break
@@ -534,8 +646,11 @@ def collect_secrets(
         enrichment_hint=(
             f"Static recipe collected {len(candidates)} candidate hardcoded-secret matches "
             f"(cap={_SECRETS_CANDIDATES_CAP}). Classify each in `candidates`: is_real_secret "
-            "yes/no, severity (info/medium/critical), sink_kind. Promote real secrets into "
-            "items with status=ok. .env files listed in source_files for diffing only."
+            "yes/no, severity (info/medium/critical), sink_kind. Write the classified entries "
+            "to `data.hardcoded_secrets` as {file, line, key, is_real_secret, severity, "
+            "sink_kind, note} without `snippet` or the value, add the file of each real "
+            "secret to `source_files`, and do not add an `items` key. .env files are "
+            "already listed in source_files."
         ),
     )
 
@@ -2191,14 +2306,23 @@ def build_inventory(
     stack_laravel["middleware_groups"] = _build_middleware_groups(project_root)
     stack_laravel["form_requests"] = _partial_on_failure(
         _build_form_requests(project_root, classes_app), class_failure)
-    # GraphQL (optional — only when library detected).
+    # GraphQL: the layer only when a library is detected; resolvers always,
+    # since a transitive webonyx is found by content without a library entry.
     gql = detect_graphql(project_root)
+    gql_library = gql["library_name"] if gql is not None else None
     if gql is not None:
         stack_laravel["graphql_layer"] = SectionPayload(
             status="ok",
             data=gql,
-            source_files=["composer.json"],
+            source_files=["composer.json", *gql["schema_files"]],
         )
+    # Recipe EXCLUDE_PATHS on top of the shared baseline keep the scan aligned
+    # with the sanity probe universe (storage/, bootstrap/cache/).
+    resolver_scan = discover_resolvers(
+        project_root, SOURCE_ROOTS,
+        exclude=(*EXCLUDE_PATHS, *(exclude or ())), library=gql_library,
+    )
+    stack_laravel["graphql_resolvers"] = resolvers_payload(resolver_scan, gql_library)
 
     # 3.4.0 Wave 2-E sections.
     stack_laravel["routes_authz_matrix"] = _partial_on_failure(

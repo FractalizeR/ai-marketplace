@@ -16,6 +16,7 @@ sys.path.insert(0, str(PLUGIN_BIN))
 from recon.recipes import laravel  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "laravel_minimal"
+GRAPHQL_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "laravel_graphql"
 
 
 def _php_available() -> bool:
@@ -248,6 +249,14 @@ class BuildInventorySmokeTests(unittest.TestCase):
         candidates = payload.data["candidates"]
         self.assertTrue(any(c["regex_match"] == "stripe_live_key" for c in candidates),
                         f"sk_live_ secret not flagged: {candidates!r}")
+        self.assertFalse(any("FAKE_FIXTURE_KEY" in c["snippet"] for c in candidates), candidates)
+
+    def test_secrets_hint_targets_hardcoded_secrets_not_items(self):
+        hint = self.result.core["secrets"].enrichment_hint
+        self.assertNotIn("Promote real secrets into items", hint)
+        self.assertIn("data.hardcoded_secrets", hint)
+        self.assertIn("without `snippet`", hint)
+        self.assertIn("source_files", hint)
 
     def test_fintech_markers_collects_composer_dep_and_bcmath(self):
         items = self.result.core["fintech_markers"].items
@@ -300,6 +309,11 @@ class BuildInventorySmokeTests(unittest.TestCase):
     def test_no_graphql_layer_when_no_lib(self):
         """Fixture has no GraphQL deps — graphql_layer must be absent."""
         self.assertNotIn("graphql_layer", self.result.recon_bags["stack"]["laravel"])
+
+    def test_graphql_resolvers_always_emitted(self):
+        payload = self.result.recon_bags["stack"]["laravel"]["graphql_resolvers"]
+        self.assertEqual(payload.status, "none")
+        self.assertEqual(payload.items, [])
 
     def test_frontend_assets_is_list_shape(self):
         """Schema v2 requires frontend_assets to be a list-section (validate_context.py:275)."""
@@ -633,7 +647,7 @@ class FrameworkSpecificSchemaTests(unittest.TestCase):
         self.assertEqual(
             keys,
             {"policies", "service_providers", "middleware_groups",
-             "form_requests", "graphql_layer",
+             "form_requests", "graphql_layer", "graphql_resolvers",
              # 3.4.0 — Wave 2-E:
              "routes_authz_matrix", "sensitive_columns", "runtime"},
         )
@@ -642,6 +656,200 @@ class FrameworkSpecificSchemaTests(unittest.TestCase):
         spec = laravel.RECON_BAGS_SCHEMA["stack"]["laravel"]["graphql_layer"]
         self.assertEqual(spec.shape, "scalar")
         self.assertFalse(spec.required)
+
+
+# ---------------------------------------------------------------------------
+# Secret snippet masking
+# ---------------------------------------------------------------------------
+
+
+# Synthetic values; each must never appear verbatim in CONTEXT.md.
+RAW_SECRETS = {
+    "stripe": "sk_live_SYNTHETIC0000aaaa1111bbbb",
+    "aws": "AKIASYNTHETIC00000AB",
+    "kv": "Zq8vT3kLm9PxR2sWsynthetic",
+    "dsn_userinfo": "acme:Synth3ticPass",
+}
+
+
+class SecretSnippetMaskingTests(unittest.TestCase):
+    def test_mask_formats(self):
+        mask = laravel._mask_secret_snippet
+        self.assertEqual(mask("const K = 'sk_live_abcdefgh1234';"), "const K = 'sk_live_<redacted:12>';")
+        self.assertEqual(mask("'secret' => 'abcdef123456',"), "'secret' => '<redacted:12>',")
+        self.assertEqual(mask("'url' => 'redis://u:p4ss@h:6379',"), "'url' => 'redis://<redacted:6>@h:6379',")
+        self.assertEqual(mask("'password' => env('DB_PASSWORD'),"), "'password' => env('DB_PASSWORD'),")
+        self.assertEqual(mask("'key' => 'changeme',"), "'key' => 'changeme',")
+
+    @unittest.skipUnless(_php_available(), "php CLI required for extractor invocation")
+    def test_context_md_carries_no_raw_secret_value(self):
+        import recon_inventory
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td) / "project"
+            project.mkdir()
+            (project / "composer.json").write_text(
+                json.dumps({"require": {"laravel/framework": "^10.0"}}), encoding="utf-8")
+            (project / "app" / "Services").mkdir(parents=True)
+            (project / "app" / "Services" / "Billing.php").write_text(
+                "<?php\n\nnamespace App\\Services;\n\nfinal class Billing\n{\n"
+                f"    private const STRIPE = '{RAW_SECRETS['stripe']}';\n"
+                f"    private array $opts = ['api_key' => '{RAW_SECRETS['kv']}'];\n"
+                "}\n", encoding="utf-8")
+            (project / "config").mkdir()
+            (project / "config" / "services.php").write_text(
+                "<?php\n\nreturn [\n"
+                f"    'ses' => ['key' => '{RAW_SECRETS['aws']}'],\n"
+                f"    'cache' => ['url' => 'redis://{RAW_SECRETS['dsn_userinfo']}@AKIA0000SYNTHETIC000/0'],\n"
+                "];\n", encoding="utf-8")
+            review_root = Path(td) / "review"
+            rc = recon_inventory.cmd_inventory(project, "laravel", review_root, True)
+            self.assertEqual(rc, 0)
+            context = (review_root / "CONTEXT.md").read_text(encoding="utf-8")
+            result = laravel.build_inventory(project, plugin_root=PLUGIN_ROOT)
+        candidates = result.core["secrets"].data["candidates"]
+        self.assertGreaterEqual(len(candidates), 3, candidates)
+        for name, raw in RAW_SECRETS.items():
+            with self.subTest(secret=name):
+                self.assertNotIn(raw, context)
+                self.assertFalse(any(raw in c["snippet"] for c in candidates), candidates)
+        self.assertIn("sk_live_<redacted:", context)
+        self.assertIn("AKIA<redacted:", context)
+
+
+# ---------------------------------------------------------------------------
+# GraphQL resolvers bag
+# ---------------------------------------------------------------------------
+
+
+GRAPHQL_FIXTURE_RESOLVERS = {
+    "app/GQL/Base/GqlResolver.php": "webonyx_signature",
+    "app/GQL/Mutation/UpdateProfileMutation.php": "webonyx_signature",
+    "app/GQL/Query/OrderListQuery.php": "webonyx_signature",
+    "app/GQL/Query/UserQuery.php": "webonyx_signature",
+    "app/GQL/Type/UserType.php": "webonyx_signature",
+}
+
+# Synthetic: references ResolveInfo only in a docblock, so no resolver rule fires.
+SYMBOL_ONLY_PHP = (
+    "<?php\n\nnamespace App\\GQL\\Support;\n\n"
+    "use GraphQL\\Type\\Definition\\ResolveInfo;\n\n"
+    "final class FieldSelection\n{\n"
+    "    /** @param ResolveInfo $info */\n"
+    "    public static function names($info): array\n    {\n        return [];\n    }\n}\n"
+)
+
+
+def _write(root: Path, rel: str, text: str) -> None:
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+@unittest.skipUnless(_php_available(), "php CLI required for extractor invocation")
+class GraphqlResolversTests(unittest.TestCase):
+    """Resolvers on an own base class in Query/Mutation dirs (webonyx style),
+    outside any library convention, still reach `graphql_resolvers`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.result = laravel.build_inventory(GRAPHQL_FIXTURE, plugin_root=PLUGIN_ROOT)
+        cls.bags = cls.result.recon_bags["stack"]["laravel"]
+
+    def test_fixture_detected_as_laravel(self):
+        match = laravel.detect(GRAPHQL_FIXTURE)
+        self.assertIsNotNone(match)
+        self.assertGreaterEqual(match.confidence, 0.7)
+
+    def test_resolvers_found_by_content_including_abstract_base(self):
+        payload = self.bags["graphql_resolvers"]
+        self.assertEqual(payload.status, "ok")
+        self.assertEqual({i["file"]: i["rule"] for i in payload.items}, GRAPHQL_FIXTURE_RESOLVERS)
+        self.assertEqual([i["file"] for i in payload.items], sorted(GRAPHQL_FIXTURE_RESOLVERS))
+        for item in payload.items:
+            self.assertEqual(set(item), {"file", "rule"})
+
+    def test_graphql_layer_source_files_without_schema_files(self):
+        payload = self.bags["graphql_layer"]
+        self.assertEqual(payload.data["library_name"], "webonyx")
+        self.assertEqual(payload.source_files, ["composer.json"])
+
+    def test_user_exclude_drops_resolver_dir(self):
+        result = laravel.build_inventory(
+            GRAPHQL_FIXTURE, plugin_root=PLUGIN_ROOT, exclude=("app/GQL/Mutation",))
+        files = {i["file"] for i in result.recon_bags["stack"]["laravel"]["graphql_resolvers"].items}
+        self.assertNotIn("app/GQL/Mutation/UpdateProfileMutation.php", files)
+        self.assertIn("app/GQL/Query/UserQuery.php", files)
+
+    def test_lighthouse_schema_file_and_convention_dir_resolver(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "composer.json", json.dumps({"require": {
+                "laravel/framework": "^10.0", "nuwave/lighthouse": "^6.0"}}))
+            _write(root, "graphql/schema.graphql", "type Query { me: User @guard }\n")
+            _write(root, "app/GraphQL/Queries/Me.php",
+                   "<?php\n\nnamespace App\\GraphQL\\Queries;\n\n"
+                   "final class Me\n{\n    public function __invoke($_, array $args)\n"
+                   "    {\n        return null;\n    }\n}\n")
+            result = laravel.build_inventory(root, plugin_root=PLUGIN_ROOT)
+        bags = result.recon_bags["stack"]["laravel"]
+        self.assertEqual(bags["graphql_layer"].source_files,
+                         ["composer.json", "graphql/schema.graphql"])
+        self.assertEqual(bags["graphql_resolvers"].status, "ok")
+        self.assertEqual(bags["graphql_resolvers"].items,
+                         [{"file": "app/GraphQL/Queries/Me.php", "rule": "convention_dir"}])
+
+    def test_symbol_files_without_resolvers_are_partial(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            _write(root, "composer.json", json.dumps({"require": {"laravel/framework": "^10.0"}}))
+            _write(root, "app/GQL/Support/FieldSelection.php", SYMBOL_ONLY_PHP)
+            result = laravel.build_inventory(root, plugin_root=PLUGIN_ROOT)
+        payload = result.recon_bags["stack"]["laravel"]["graphql_resolvers"]
+        self.assertEqual(payload.status, "partial")
+        self.assertEqual(payload.items, [])
+        self.assertNotIn("graphql_layer", result.recon_bags["stack"]["laravel"])
+
+
+@unittest.skipUnless(_php_available(), "php CLI required for extractor invocation")
+class GraphqlResolversSanityTests(unittest.TestCase):
+    """The probe universe is every SOURCE_ROOTS file referencing a GraphQL
+    resolver symbol: the fixture is coverage-clean, and a symbol file no rule
+    matched becomes a coverage gap."""
+
+    def _sanity(self, project: Path):
+        import recon_inventory
+        from validate_context import sanity_check
+        review_root = project.parent / "review"
+        rc = recon_inventory.cmd_inventory(project, "laravel", review_root, True)
+        self.assertEqual(rc, 0)
+        return sanity_check(review_root, project_root=project)
+
+    def _probe_output(self, res):
+        warnings = [w for w in res.warnings if w.startswith("sanity[GraphQL resolvers]")]
+        gaps = [g for g in res.gaps if g["label"] == "GraphQL resolvers"]
+        return warnings, gaps
+
+    def test_fixture_is_coverage_clean(self):
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td) / "project"
+            shutil.copytree(GRAPHQL_FIXTURE, project)
+            res = self._sanity(project)
+        self.assertTrue(res.ok(), res.errors)
+        self.assertEqual(self._probe_output(res), ([], []))
+        self.assertEqual(res.gaps, [])
+
+    def test_symbol_file_matching_no_rule_is_a_coverage_gap(self):
+        with tempfile.TemporaryDirectory() as td:
+            project = Path(td) / "project"
+            shutil.copytree(GRAPHQL_FIXTURE, project)
+            _write(project, "app/GQL/Support/FieldSelection.php", SYMBOL_ONLY_PHP)
+            res = self._sanity(project)
+        warnings, gaps = self._probe_output(res)
+        self.assertEqual(len(warnings), 1, res.warnings)
+        self.assertEqual(len(gaps), 1, res.gaps)
+        self.assertEqual(gaps[0]["kind"], "coverage")
+        self.assertEqual(gaps[0]["section_path"], "recon_bags.stack.laravel.graphql_resolvers")
+        self.assertEqual(gaps[0]["files"], ["app/GQL/Support/FieldSelection.php"])
 
 
 # ---------------------------------------------------------------------------
@@ -767,9 +975,19 @@ class SanityProbesTests(unittest.TestCase):
             # 3.4.0 — Wave 2-E:
             "recon_bags.stack.laravel.routes_authz_matrix",
             "recon_bags.stack.laravel.sensitive_columns",
+            "recon_bags.stack.laravel.graphql_resolvers",
         }
         for probe in probes:
             self.assertIn(probe.section_path, emitted_paths)
+
+    def test_graphql_resolvers_probe_universe_is_symbol_files_under_source_roots(self):
+        from recon.graphql_detect import GRAPHQL_SYMBOL_RE
+        probe = next(p for p in laravel.sanity_probes()
+                     if p.section_path == "recon_bags.stack.laravel.graphql_resolvers")
+        self.assertEqual(probe.label, "GraphQL resolvers")
+        self.assertEqual(probe.content_filter, GRAPHQL_SYMBOL_RE)
+        self.assertEqual(probe.glob_patterns, [f"{r}/**/*.php" for r in laravel.SOURCE_ROOTS])
+        self.assertTrue(probe.coverage)
 
 
 if __name__ == "__main__":
