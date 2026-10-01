@@ -31,6 +31,9 @@ from typing import Literal
 
 _VAR_PLACEHOLDER_RE = re.compile(r"\$var_\d+")
 
+# What dedupe and compliant workers write in place of a secret value.
+REDACTED_TOKEN = "<redacted>"
+
 
 def _normalize_snippet_for_hash(snippet: str) -> str:
     """Collapse worker-emitted `$var_<N>` placeholders to a stable `$VAR`.

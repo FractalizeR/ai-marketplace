@@ -208,5 +208,63 @@ class OverRedactionTests(_Run):
         self.assertNotIn("<redacted>", joined)
 
 
+
+class ReviewRoundDedupeTests(_Run):
+    def _context(self, *candidates):
+        rows = []
+        for file, line in candidates:
+            rows += [f"    - file: {file}", f"      line: {line}", "      key: secret",
+                     "      regex_match: key_value_pair"]
+        (self.review / "CONTEXT.md").write_text("\n".join((
+            "---", "schema_version: 2", "---", "", "## Secrets", "<!-- section_id: secrets -->", "",
+            "```yaml", "status: pending_enrichment", "enrichment_hint: classify", "data:",
+            "  candidates:", *rows, "source_files: []", "```", "",
+        )), encoding="utf-8")
+
+    def test_two_secrets_in_one_file_stay_two_findings(self):
+        lines = ["<?php", "return ["] + [f"    'x{i}' => 1," for i in range(3, 25)] + ["];"]
+        lines[9] = "    'secret' => 'FAKEfirstSecret01',"
+        lines[19] = "    'secret' => 'FAKEsecondSecret02',"
+        (self.project / "config").mkdir()
+        (self.project / "config" / "services.php").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        self._context(("config/services.php", 10), ("config/services.php", 20))
+        self.wave("W1_PART1.md", MARKER + "\n".join((
+            _vuln(1, "config/services.php", 10, "'secret' => 'FAKEfirstSecret01',", symbol="unknown"),
+            _vuln(2, "config/services.php", 20, "'secret' => 'FAKEsecondSecret02',", symbol="unknown"),
+        )))
+        self.run_dedupe()
+        rows = self.findings()["confirmed"]
+        self.assertEqual(sorted((r["sink_line"], r["is_primary"]) for r in rows), [(10, True), (20, True)])
+        report = self.outputs()["REPORT.md"]
+        self.assertIn("- After dedup: 2", report)
+        self.assertIn("config/services.php:10", report)
+        self.assertIn("config/services.php:20", report)
+
+    def test_redacted_hash_binds_side_records_only_within_its_file(self):
+        (self.project / ".env").write_text("APP_SECRET=FAKEappSecret0123\n", encoding="utf-8")
+        self.wave("W1_PART1.md", MARKER + "\n".join((
+            _vuln(1, ".env", 1, "APP_SECRET=FAKEappSecret0123", symbol="unknown"),
+            _hardening(1, ".env.test", 1, "APP_SECRET=<redacted>", "a test-only value"),
+        )))
+        self.run_dedupe()
+        [note] = self.findings()["hardening"]
+        self.assertIsNone(note["matched_to"])
+
+    def test_markdown_and_findings_json_agree_on_locations(self):
+        (self.project / ".env").write_text("APP_SECRET=FAKEsymbol9Runner\n", encoding="utf-8")
+        self.wave("W1_PART1.md", MARKER + _vuln(
+            1, "src/FAKEsymbol9Runner/Job.php", 42, "$this->run($cmd)",
+            symbol="FAKEsymbol9Runner::run", sink_kind="command_injection", family="injection",
+            description="the APP_SECRET value FAKEsymbol9Runner is printed"))
+        self.run_dedupe()
+        [row] = self.findings()["confirmed"]
+        self.assertEqual(row["sink_file"], "src/FAKEsymbol9Runner/Job.php")
+        outputs = self.outputs()
+        self.assertIn("`src/FAKEsymbol9Runner/Job.php:42`", outputs["REPORT.md"])
+        self.assertIn("`src/FAKEsymbol9Runner/Job.php:42`", outputs["injection.md"])
+        self.assertIn("* **enclosing_symbol**: FAKEsymbol9Runner::run", outputs["injection.md"])
+        self.assertIn("the APP_SECRET value <redacted> is printed", outputs["injection.md"])
+
+
 if __name__ == "__main__":
     unittest.main()

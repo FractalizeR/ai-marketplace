@@ -454,7 +454,7 @@ def collect_authz_usage(
                     "kind": label,
                     "file": rel,
                     "line": lineno,
-                    "snippet": line.strip()[:120],
+                    "snippet": line.strip(),
                 })
                 break
     return items
@@ -579,7 +579,7 @@ def collect_fintech_markers(
                 "marker": m.group(0).strip("("),
                 "file": rel,
                 "line": lineno,
-                "snippet": line.strip()[:120],
+                "snippet": line.strip(),
             })
     return items
 

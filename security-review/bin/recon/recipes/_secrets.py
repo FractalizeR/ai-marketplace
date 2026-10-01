@@ -9,6 +9,7 @@ line itself.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -180,12 +181,18 @@ def _inside_git_checkout(project_root: Path) -> bool:
     return any((d / ".git").exists() for d in (project_root, *project_root.parents))
 
 
+def _git_env() -> dict[str, str]:
+    """The caller's environment without `GIT_*`: an inherited `GIT_DIR` or
+    `GIT_WORK_TREE` would answer for another repository's index."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+
+
 def _git_ls_dotenv(project_root: Path) -> list[bytes]:
     try:
         proc = subprocess.run(
             # fsmonitor would run a command from the audited repository's config.
             ["git", "-c", "core.fsmonitor=false", "ls-files", "-z", "--", ".env", ".env.*"],
-            cwd=project_root, capture_output=True, timeout=5,
+            cwd=project_root, capture_output=True, timeout=5, env=_git_env(),
         )
     except FileNotFoundError as exc:
         raise _GitUnavailable("git not on PATH") from exc

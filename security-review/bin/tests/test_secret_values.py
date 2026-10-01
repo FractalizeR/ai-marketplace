@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import re
 import shutil
 import sys
 import tempfile
@@ -246,6 +247,93 @@ class CredentialPatternTests(unittest.TestCase):
     def test_public_certificate_is_kept(self):
         text = "-----BEGIN CERTIFICATE-----\nMIIEpublic\n-----END CERTIFICATE-----"
         self.assertEqual(secret_values.known_secret_values(None).redact(text), (text, 0))
+
+
+
+class ReviewRoundTests(_Project):
+    """Shapes the first version missed or over-redacted."""
+
+    def test_reference_and_path_rules_judge_the_whole_value(self):
+        self.write(".env", "\n".join((
+            "API_TOKEN=FAKEKp%Zq%9!wxy",
+            "PG_URL=postgres://u:FAKEp%C3%A9ssW0rd1@h.internal/appdb",
+            "OTHER_PASSWORD=summer/FAKE2024",
+            "MIXED_SECRET=FAKEs3cr3t${X}",
+            "",
+        )))
+        known = self.known()
+        for value in ("FAKEKp%Zq%9!wxy", "FAKEp%C3%A9ssW0rd1", "FAKEpéssW0rd1", "summer/FAKE2024",
+                      "FAKEs3cr3t${X}"):
+            with self.subTest(value=value):
+                self.assertEqual(known.redact(f"x {value} y")[0], "x <redacted> y")
+        self.assertEqual(known.redact("postgres://u:FAKEp%C3%A9ssW0rd1@h.internal/appdb")[0],
+                         "postgres://u:<redacted>@h.internal/appdb")
+
+    def test_secret_word_before_a_qualifier_suffix(self):
+        self.write(".env", "\n".join((
+            "DB_PASSWORD_PROD=FAKEqualProd01", "STRIPE_SECRET_TEST=FAKEqualTest02",
+            "SECRET_KEY_BASE=FAKEqualBase03", "APP_SECRET_OLD=FAKEqualOld04", "",
+        )))
+        out, n = self.known().redact("FAKEqualProd01 FAKEqualTest02 FAKEqualBase03 FAKEqualOld04")
+        self.assertEqual((out, n), (" ".join(["<redacted>"] * 4), 4))
+
+    def test_vendor_prefix_inside_an_identifier_is_kept(self):
+        known = secret_values.known_secret_values(None)
+        text = ("$task_live_reporting_enabled, $risk_test_coverage_report, kiosk_test_mode_value, "
+                "AKIAEXAMPLEEXAMPLE1234")
+        self.assertEqual(known.redact(text), (text, 0))
+        self.assertEqual(known.redact("key sk_live_FAKE0123456789")[0], "key <redacted>")
+
+    def test_userinfo_password_in_every_encoding(self):
+        self.write(".env", "DATABASE_URL=mysql://app:FAKEp!ss99@db/app\n")
+        known = self.known()
+        for form in ("FAKEp!ss99", "FAKEp%21ss99"):
+            with self.subTest(form=form):
+                self.assertEqual(known.redact(f"pw {form} end")[0], "pw <redacted> end")
+
+    def test_username_that_is_the_credential(self):
+        self.write(".env", "\n".join((
+            "MAILGUN_URL=mailgun+api://key-FAKE0123456789abcd:mg.example.org@default",
+            "NOTIFY_URL=slack://FAKEtokenOnlyUser42@default",
+            "DATABASE_URL=mysql://appuser:FAKEdbPass77@db/app",
+            "",
+        )))
+        out, _ = self.known().redact(
+            "key-FAKE0123456789abcd and FAKEtokenOnlyUser42; appuser connects to db")
+        self.assertEqual(out, "<redacted> and <redacted>; appuser connects to db")
+
+    def test_php_double_quoted_escapes_are_decoded(self):
+        self.write("src/Cfg.php", '<?php\n$cfg = [\'password\' => "FAKE\\x41sec\\u{42}ret\\10199"];\n')
+        known = self.known(candidates=[
+            {"file": "src/Cfg.php", "line": 2, "key": "password", "regex_match": "key_value_pair"},
+        ])
+        self.assertEqual(known.redact("The password is FAKEAsecBretA99.")[0], "The password is <redacted>.")
+
+    def test_pem_body_with_escaped_slashes(self):
+        known = secret_values.known_secret_values(None)
+        text = "-----BEGIN PRIVATE KEY-----\\nMIIEFAKE\\/Body99\\/more\\n-----END PRIVATE KEY----- tail"
+        self.assertEqual(known.redact(text)[0], "<redacted> tail")
+        truncated = "-----BEGIN PRIVATE KEY-----\\nMIIEFAKE\\/Body99\\/more"
+        self.assertEqual(known.redact(truncated)[0], "<redacted>")
+
+    def test_identifier_shaped_value_stays_pair_only(self):
+        self.write(".env", "MAILER_PASSWORD=task_manager\nDB_PASSWORD=reset_password\n")
+        known = self.known()
+        text = "src/Service/task_manager/Runner.php and templates/reset_password/request.html.twig"
+        self.assertEqual(known.redact(text), (text, 0))
+        self.assertEqual(known.redact("MAILER_PASSWORD=task_manager")[0], "MAILER_PASSWORD=<redacted>")
+
+    def test_pairs_and_userinfo_compile_to_one_pattern_each(self):
+        def word(i):
+            return "q" + chr(97 + i // 26) + chr(97 + i % 26) + "zv"
+        self.write(".env", "".join(f"PIN{i}_PASSWORD={i:06d}\nU{i}_URL=redis://:{word(i)}@h\n"
+                                   for i in range(1, 50)))
+        known = self.known()
+        _, pairs, userinfo = known._patterns()
+        self.assertIsInstance(pairs, re.Pattern)
+        self.assertIsInstance(userinfo, re.Pattern)
+        self.assertEqual(known.redact(f"PIN7_PASSWORD=000007 redis://:{word(7)}@h 000007")[0],
+                         "PIN7_PASSWORD=<redacted> redis://:<redacted>@h 000007")
 
 
 if __name__ == "__main__":

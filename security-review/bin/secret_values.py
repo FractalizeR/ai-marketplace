@@ -13,13 +13,17 @@ URL-decoded, JSON-escaped and quote-escaped forms):
 
   - 8+ characters: replaced anywhere;
   - 4-7 characters: replaced only between non-word characters;
-  - shorter, or only letters / only digits and shorter than 12: replaced only
-    right after the key it was harvested under (`<KEY>=<value>`,
+  - shorter, only letters / only digits and shorter than 12, or two to three
+    lowercase words joined by `_`/`-` (`task_manager`): replaced only right
+    after the key it was harvested under (`<KEY>=<value>`,
     `'<key>' => '<value>'`) or inside URL userinfo, never on its own
-    (`postgres`, `12345` are ordinary words and numbers in a report).
+    (`postgres`, `12345`, `reset_password` are ordinary words, numbers and
+    identifiers in a report).
 
-A URL value yields only its userinfo (and query parameters with a secret
-name); host, port and database name stay. Values live only in memory: no
+A URL value yields only its userinfo password, and its username when the
+password is empty or the username is itself a credential (vendor prefix, or
+16+ characters mixing letters and digits), plus query parameters with a
+secret name; host, port and database name stay. Values live only in memory: no
 exception, warning, repr or log line carries one.
 """
 
@@ -45,10 +49,16 @@ _MAX_FILE_BYTES = 1_000_000
 _GLOBAL_MIN = 8
 _BOUNDED_MIN = 4
 _PLAIN_WORD_MAX = 12
+_KEY_LIKE_MIN = 16
 _LINE_PIECE_MIN = 16
 _WORD = r"A-Za-z0-9_"
 
 _URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+# Two or three lowercase words joined by `_`/`-` read as identifiers
+# (`task_manager`, `reset_password`): replacing one everywhere would rewrite
+# paths and symbols. Four words and more is a passphrase.
+_WORD_COMPOUND_RE = re.compile(r"^[a-z]+(?:[_-][a-z]+){1,2}$")
+_WORD_COMPOUND_MAX = 24
 _LINE_SPLIT_RE = re.compile(r"\r?\n|\\[nr]")
 _PEM_MARKER_RE = re.compile(r"^-----(?:BEGIN|END) [A-Z0-9 ]+-----$")
 _TEXT_PATTERNS = [p for p, label in CREDENTIAL_PATTERNS if label != "private_key_pem"]
@@ -84,10 +94,10 @@ class KnownSecrets:
         if not isinstance(value, str):
             return
         value = value.strip()
-        if self._skipped(value, key):
-            return
         if _URL_RE.match(value):
-            self._add_url(value, key)
+            self._add_url(value)
+            return
+        if self._skipped(value, key):
             return
         self._add_plain(value, key)
         if value.startswith("base64:") and len(value) > len("base64:"):
@@ -110,15 +120,19 @@ class KnownSecrets:
                 return False
         return False
 
-    def _add_url(self, url: str, key: Optional[str]) -> None:
+    def _add_url(self, url: str) -> None:
         rest = url[url.index("://") + 3:]
         authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
         if "@" in authority:
             userinfo = authority.rsplit("@", 1)[0]
-            user, sep, password = userinfo.partition(":")
-            for part, wanted in ((password, True), (user, not sep or (key is not None and is_secret_key(key)))):
-                if wanted and part and not is_placeholder(part):
-                    for form in {part, unquote(part)}:
+            user, _, password = userinfo.partition(":")
+            for part, wanted in ((password, True), (user, not password or _looks_like_credential(user))):
+                if not wanted or not part:
+                    continue
+                for base in {part, unquote(part)}:
+                    if is_placeholder(base):
+                        continue
+                    for form in _forms(base):
                         self._add_forms(form, None, userinfo=True)
         query = rest.split("?", 1)[1] if "?" in rest else ""
         for name, val in parse_qsl(query.split("#", 1)[0], keep_blank_values=False):
@@ -133,7 +147,10 @@ class KnownSecrets:
         if not form or is_placeholder(form):
             return
         self._compiled = None
-        plain_word = (form.isalpha() or form.isdigit()) and len(form) < _PLAIN_WORD_MAX
+        plain_word = (
+            ((form.isalpha() or form.isdigit()) and len(form) < _PLAIN_WORD_MAX)
+            or (_WORD_COMPOUND_RE.match(form) is not None and len(form) < _WORD_COMPOUND_MAX)
+        )
         if len(form) < _BOUNDED_MIN or plain_word:
             if userinfo:
                 self._userinfo.add(form)
@@ -146,21 +163,23 @@ class KnownSecrets:
 
     def _patterns(self):
         if self._compiled is None:
-            alts = [re.escape(v) for v in sorted(self._global, key=lambda v: (-len(v), v))]
-            bounded = [re.escape(v) for v in sorted(self._bounded, key=lambda v: (-len(v), v))]
-            parts = alts + ([rf"(?<![{_WORD}])(?:{'|'.join(bounded)})(?![{_WORD}])"] if bounded else [])
+            def longest_first(values):
+                return [re.escape(v) for v in sorted(values, key=lambda v: (-len(v), v))]
+
+            parts = longest_first(self._global)
+            if self._bounded:
+                parts.append(rf"(?<![{_WORD}])(?:{'|'.join(longest_first(self._bounded))})(?![{_WORD}])")
             known = re.compile("|".join(parts)) if parts else None
-            pairs = [
-                re.compile(
-                    rf"(?<![{_WORD}])(?i:{re.escape(k)})(?P<sep>['\"]?\s*(?:=>|=|:)\s*['\"]?)"
-                    rf"{re.escape(v)}(?![{_WORD}])"
-                )
-                for k, v in sorted(self._pairs)
+            # One group per pair: the matched group is the value to replace.
+            pair_alts = [
+                rf"(?i:{re.escape(k)})['\"]?\s*(?:=>|=|:)\s*['\"]?({re.escape(v)})"
+                for k, v in sorted(self._pairs, key=lambda kv: (-len(kv[1]), kv))
             ]
-            userinfo = [
-                re.compile(rf"(?P<head>://(?:[^\s/@:]*:)?){re.escape(v)}(?=[:@])")
-                for v in sorted(self._userinfo)
-            ]
+            pairs = (re.compile(rf"(?<![{_WORD}])(?:{'|'.join(pair_alts)})(?![{_WORD}])")
+                     if pair_alts else None)
+            userinfo = (re.compile(rf"(?P<head>://(?:[^\s/@:]*:)?)"
+                                   rf"(?:{'|'.join(longest_first(self._userinfo))})(?=[:@])")
+                        if self._userinfo else None)
             self._compiled = (known, pairs, userinfo)
         return self._compiled
 
@@ -174,11 +193,14 @@ class KnownSecrets:
         if known is not None:
             text, n = known.subn(REDACTED, text)
             total += n
-        for pat in pairs:
-            text, n = pat.subn(lambda m: m.group(0)[: m.end("sep") - m.start()] + REDACTED, text)
+        if pairs is not None:
+            def keep_key(m: re.Match) -> str:
+                g = m.lastindex
+                return m.string[m.start():m.start(g)] + REDACTED + m.string[m.end(g):m.end()]
+            text, n = pairs.subn(keep_key, text)
             total += n
-        for pat in userinfo:
-            text, n = pat.subn(lambda m: m.group("head") + REDACTED, text)
+        if userinfo is not None:
+            text, n = userinfo.subn(lambda m: m.group("head") + REDACTED, text)
             total += n
         text, n = PEM_PRIVATE_KEY_RE.subn(REDACTED, text)
         total += n
@@ -187,31 +209,23 @@ class KnownSecrets:
             total += n
         return text, total
 
-    def redact_obj(self, obj, skip_keys: frozenset[str] = frozenset()):
-        """Every string inside a JSON-shaped value redacted (dict keys and the
-        values of `skip_keys` kept); returns `(obj, replacements)`."""
-        if isinstance(obj, str):
-            return self.redact(obj)
-        if isinstance(obj, list):
-            out, total = [], 0
-            for v in obj:
-                r, n = self.redact_obj(v, skip_keys)
-                out.append(r)
-                total += n
-            return out, total
-        if isinstance(obj, tuple):
-            out_list, total = self.redact_obj(list(obj), skip_keys)
-            return tuple(out_list), total
-        if isinstance(obj, dict):
-            out_d, total = {}, 0
-            for k, v in obj.items():
-                if k in skip_keys:
-                    out_d[k] = v
-                    continue
-                out_d[k], n = self.redact_obj(v, skip_keys)
-                total += n
-            return out_d, total
-        return obj, 0
+    def redact_list(self, values: list[str]) -> tuple[list[str], int]:
+        out, total = [], 0
+        for v in values:
+            r, n = self.redact(v)
+            out.append(r)
+            total += n
+        return out, total
+
+
+def _looks_like_credential(user: str) -> bool:
+    """A URL username that is the credential itself (`key-…` API keys,
+    tokens): a vendor prefix, or 16+ characters mixing letters and digits."""
+    u = unquote(user)
+    if any(p.search(u) for p, _ in CREDENTIAL_PATTERNS):
+        return True
+    return (len(u) >= _KEY_LIKE_MIN and any(c.isalpha() for c in u)
+            and any(c.isdigit() for c in u) and "@" not in u)
 
 
 def _forms(value: str) -> set[str]:
@@ -290,36 +304,76 @@ def parse_dotenv(text: str) -> list[tuple[str, str, str]]:
     return out
 
 
+_PHP_DOUBLE_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{1,2})|u\{([0-9A-Fa-f]+)\}|([0-7]{1,3})|(.))", re.S)
+_DATA_DOUBLE_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))", re.S)
+_NAMED_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "v": "\v", "f": "\f", "e": "\x1b",
+                  "0": "\0", "b": "\b", "a": "\a"}
+_PHP_NAMED_ESCAPES = frozenset("nrtvfe")
+
+
+def _chr(code: str) -> str:
+    try:
+        return chr(int(code, 16))
+    except (ValueError, OverflowError):
+        return ""
+
+
+def _unescape_double(raw: str, *, php: bool) -> str:
+    """A double-quoted literal's value: PHP rules (`\\xHH`, `\\u{...}`, octal;
+    an unknown escape keeps its backslash) or YAML/JSON rules (`\\uHHHH`)."""
+    if php:
+        def sub(m: re.Match) -> str:
+            if m.group(1):
+                return _chr(m.group(1))
+            if m.group(2):
+                return _chr(m.group(2))
+            if m.group(3):
+                return chr(int(m.group(3), 8) & 0xFF)
+            c = m.group(4)
+            if c in "\\$\"":
+                return c
+            return _NAMED_ESCAPES[c] if c in _PHP_NAMED_ESCAPES else "\\" + c
+        return _PHP_DOUBLE_ESCAPE_RE.sub(sub, raw)
+
+    def sub_data(m: re.Match) -> str:
+        code = m.group(1) or m.group(2) or m.group(3)
+        if code:
+            return _chr(code)
+        c = m.group(4)
+        return _NAMED_ESCAPES.get(c, c)
+    return _DATA_DOUBLE_ESCAPE_RE.sub(sub_data, raw)
+
+
 def _quoted_literal(line: str, start: int, ext: str) -> Optional[tuple[str, str]]:
     """`(decoded, raw)` of the one-line literal starting at `line[start]`."""
     if start >= len(line):
         return None
     q = line[start]
+    yaml = ext in (".yaml", ".yml")
     if q not in "'\"":
         if ext not in _UNQUOTED_VALUE_EXTS:
             return None
         raw = re.split(r"[ \t]+#", line[start:], maxsplit=1)[0].strip().rstrip(",;")
         return (raw, raw) if raw else None
-    j, buf = start + 1, []
+    j = start + 1
     while j < len(line):
         c = line[j]
         if c == q:
-            if ext in (".yaml", ".yml") and q == "'" and line[j + 1:j + 2] == "'":
-                buf.append("'")
+            if yaml and q == "'" and line[j + 1:j + 2] == "'":
                 j += 2
                 continue
-            return "".join(buf), line[start + 1:j]
-        if c == "\\" and j + 1 < len(line) and not (ext in (".yaml", ".yml") and q == "'"):
-            nxt = line[j + 1]
-            if q == "'":
-                buf.append(nxt if nxt in "'\\" else "\\" + nxt)
-            else:
-                buf.append(_DOUBLE_ESCAPES.get(nxt, nxt))
-            j += 2
-            continue
-        buf.append(c)
-        j += 1
-    return None
+            break
+        j += 2 if c == "\\" and not (yaml and q == "'") else 1
+    else:
+        return None
+    raw = line[start + 1:j]
+    if q == "'":
+        decoded = raw.replace("''", "'") if yaml else re.sub(r"\\([\\'])", r"\1", raw)
+    else:
+        decoded = _unescape_double(raw, php=ext == ".php")
+    return decoded, raw
 
 
 def _literals_after_key(line: str, key: str, ext: str) -> list[tuple[str, str]]:

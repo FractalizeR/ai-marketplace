@@ -86,5 +86,29 @@ class SharedVocabularyTests(unittest.TestCase):
         self.assertNotIn("FAKEboot", intro.redact_stderr_secrets("boot: APP_KEY=FAKEbootKey99"))
 
 
+
+class ReviewRoundVocabularyTests(unittest.TestCase):
+    def test_qualifier_suffixes_and_bigrams(self):
+        for key in ("DB_PASSWORD_PROD", "STRIPE_SECRET_TEST", "SECRET_KEY_BASE", "APP_SECRET_OLD",
+                    "PASSWORD_PRODUCTION", "API_TOKEN_2", "APP_SERVICE_SECRET_PREVIOUS",
+                    "auth_bearer", "auth_basic", "pass_phrase"):
+            with self.subTest(key=key):
+                self.assertTrue(secret_vocab.is_secret_key(key))
+        for key in ("prod", "test_mode", "DB_PASSWORD_FILE_PROD", "PUBLIC_KEY_OLD"):
+            with self.subTest(key=key):
+                self.assertFalse(secret_vocab.is_secret_key(key))
+
+    def test_placeholder_rules_need_the_whole_value(self):
+        for value in ("FAKEKp%Zq%9!wxy", "FAKEp%C3%A9ssW0rd1", "summer/2024", "FAKEs3cr3t${X}",
+                      "postgres://u:FAKEp%C3%A9ssW0rd1@h/db", "env(FAKE)x"):
+            with self.subTest(value=value):
+                self.assertFalse(secret_vocab.is_placeholder(value))
+
+    def test_stderr_value_with_an_escaped_quote_is_masked_whole(self):
+        out = intro.redact_stderr_secrets('boot failed: DB_PASSWORD="FAKEpre\\"FAKEsuf99" rejected')
+        self.assertNotIn("FAKEsuf99", out)
+        self.assertNotIn("FAKEpre", out)
+
+
 if __name__ == "__main__":
     unittest.main()

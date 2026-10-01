@@ -23,6 +23,7 @@ from .models import (
     FLAG_MERGED_WITHOUT_SYMBOL,
     FLAG_NO_FILE,
     FLAG_PARSE_FAILED,
+    REDACTED_TOKEN,
     SEVERITY_RANK,
     Finding,
     HardeningNote,
@@ -149,6 +150,20 @@ def _normalize_symbol(raw: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _redacted_location(record) -> tuple:
+    """`(sink_line,)` for a snippet holding `<redacted>`, else `()`. Two
+    secrets in one file differ only by their value, so their redacted snippets
+    hash alike; the line keeps them apart, while a compliant and a copying
+    worker on the same line still share the key."""
+    return (record.sink_line,) if REDACTED_TOKEN in (record.sink_snippet or "") else ()
+
+
+def _hash_key(record) -> tuple:
+    if REDACTED_TOKEN in (record.sink_snippet or ""):
+        return (record.sink_hash, record.sink_file)
+    return (record.sink_hash,)
+
+
 def _dedup_bucket(f: Finding) -> tuple[str, tuple, tuple]:
     """Classify finding into a dedup strategy.
 
@@ -161,19 +176,20 @@ def _dedup_bucket(f: Finding) -> tuple[str, tuple, tuple]:
 
     has_hash = bool(f.sink_snippet) and f.sink_hash != "nohash00"
     norm_symbol = _normalize_symbol(f.enclosing_symbol)
+    location = _redacted_location(f)
 
     if f.is_unknown_symbol:
         primary = (
             f.sink_file, f.sink_kind, f.root_cause_family,
             f.sink_hash if has_hash else f"line_bucket_{f.sink_line // 5}",
-        )
+        ) + location
         fallback = (
             f.sink_file, f.sink_kind, f.root_cause_family,
             f"line_bucket_{f.sink_line // 5}",
         )
         return "unknown_symbol", primary, fallback
 
-    primary = (f.sink_file, f.sink_kind, f.root_cause_family, norm_symbol, f.sink_hash)
+    primary = (f.sink_file, f.sink_kind, f.root_cause_family, norm_symbol, f.sink_hash) + location
     fallback = (f.sink_file, f.sink_kind, f.root_cause_family, norm_symbol)
     return "primary", primary, fallback
 
@@ -587,13 +603,15 @@ def attach_side_records(
     _normalize_known_other_kinds(needs_validation)
     _normalize_known_other_kinds(hardening)
 
-    by_hash: dict[str, MergedFinding] = {}
+    # A redacted snippet's hash is the same in every file holding that key, so
+    # it binds only within its own file.
+    by_hash: dict[tuple, MergedFinding] = {}
     by_fallback: dict[tuple, list[tuple[int, MergedFinding]]] = {}
     by_location: dict[tuple, list[tuple[int, MergedFinding]]] = {}
     for mf in merged:
         for f in [mf.primary] + mf.merged_from:
             if f.sink_hash != "nohash00":
-                by_hash.setdefault(f.sink_hash, mf)
+                by_hash.setdefault(_hash_key(f), mf)
             if _is_malformed(f):
                 # `dedupe()` drops these on Pass 0, before any location merge
                 # runs, so they are not a place a record could have merged
@@ -615,7 +633,7 @@ def attach_side_records(
     def _bind(record) -> Optional[tuple[MergedFinding, bool]]:
         """Return (finding, bound_by_hash) for the first tier that matches."""
         if record.sink_hash != "nohash00":
-            target = by_hash.get(record.sink_hash)
+            target = by_hash.get(_hash_key(record))
             if target is not None:
                 return target, True
         candidates = by_fallback.get(_record_fallback_key(record))

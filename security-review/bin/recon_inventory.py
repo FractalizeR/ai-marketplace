@@ -129,13 +129,40 @@ def _secret_candidates(result: InventoryResult) -> list[dict]:
     return [e for e in entries if isinstance(e, dict)] if isinstance(entries, list) else []
 
 
+# Keys whose strings are prose, copied source text or config values; every
+# other string (file, path, handler, class, route_name, identifier, kind, ...)
+# is structure that sanity and the planner route on, and is never rewritten.
+_TEXT_KEYS = frozenset({
+    "snippet", "reason", "enrichment_hint", "warnings", "errors", "note", "notes",
+    "message", "description", "detail", "evidence", "settings", "value", "dsn",
+    "console_gap_reason",
+})
+# Collectors keep the whole source line; it is cut only after redaction, so a
+# long secret cannot survive as a truncated prefix the redactor no longer knows.
+SNIPPET_MAX = 120
+
+
+def _redact_text(obj, known: "secret_values.KnownSecrets", key: Optional[str] = None,
+                 inside: bool = False):
+    if isinstance(obj, dict):
+        return {k: _redact_text(v, known, k, inside or k in _TEXT_KEYS) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_redact_text(v, known, key, inside) for v in obj]
+    if isinstance(obj, str) and inside:
+        text, _ = known.redact(obj)
+        return text[:SNIPPET_MAX] if key == "snippet" else text
+    return obj
+
+
 def _redact_payload(payload: SectionPayload, known: "secret_values.KnownSecrets") -> SectionPayload:
-    changes = {}
-    for name in ("items", "data", "reason", "enrichment_hint", "source_files", "warnings"):
-        value, n = known.redact_obj(getattr(payload, name))
-        if n:
-            changes[name] = value
-    return dataclasses.replace(payload, **changes) if changes else payload
+    return dataclasses.replace(
+        payload,
+        items=_redact_text(payload.items, known),
+        data=_redact_text(payload.data, known),
+        reason=_redact_text(payload.reason, known, inside=True),
+        enrichment_hint=_redact_text(payload.enrichment_hint, known, inside=True),
+        warnings=_redact_text(payload.warnings, known, inside=True),
+    )
 
 
 def _enrichment_marker(scope: str) -> str:
@@ -640,10 +667,10 @@ def cmd_inventory(
         "errors": result.errors,
     }
 
-    # Every string reaching CONTEXT.md, whichever collector produced it: a
-    # snippet column copied from a source line can hold a live credential.
+    # Every text field reaching CONTEXT.md, whichever collector produced it: a
+    # snippet copied from a source line can hold a live credential.
     known = secret_values.known_secret_values(project_root, candidates=_secret_candidates(result))
-    frontmatter, _ = known.redact_obj(frontmatter)
+    frontmatter = _redact_text(frontmatter, known)
     body_parts = []
     for sid, payload in result.core.items():
         body_parts.append(_section_md(sid, _redact_payload(payload, known)))
@@ -716,17 +743,23 @@ def cmd_console_preflight(
 
     suggestions = [dataclasses.asdict(s) for s in probe.suggestions]
 
+    known = secret_values.known_secret_values(project_root)
+
+    def _redact_reason(text: Optional[str]) -> Optional[str]:
+        # Known values first: the pattern pass alone can stop at an escaped quote.
+        return redact_stderr_secrets(known.redact(text)[0]) if text else text
+
     if runner.mode == "disabled":
         print(json.dumps({
             "applicable": True, "ok": False, "mode": "disabled",
-            "reason": redact_stderr_secrets(runner.disabled_reason), "suggestions": suggestions,
+            "reason": _redact_reason(runner.disabled_reason), "suggestions": suggestions,
         }))
         return 3
 
     ok, warning = _sandbox.try_console_smoke(runner)
     print(json.dumps({
         "applicable": True, "ok": ok, "mode": runner.mode,
-        "reason": None if ok else redact_stderr_secrets(warning), "suggestions": suggestions,
+        "reason": None if ok else _redact_reason(warning), "suggestions": suggestions,
     }))
     return 0 if ok else 3
 

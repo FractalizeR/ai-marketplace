@@ -91,7 +91,7 @@ _SECRET_WORDS_ALT = "|".join(re.escape(k) for k in _STDERR_KEY_WORDS)
 _KV_RE = re.compile(
     rf"(?i)(?<![\w.-])(?P<key>(?:[\w-]+[._])?(?:{_SECRET_WORDS_ALT}))(?P<kq>[\"']?)"
     r"(?P<sep>\s*(?:=>|[:=])\s*)"
-    r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&}\]]+)"
+    r"(?P<value>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;&}\]]+)"
 )
 # The whole userinfo is masked: notifier / mailer DSNs carry the secret as a
 # bare token (`slack://TOKEN@`) or in the user half (`mailgun+api://KEY:DOMAIN@`).

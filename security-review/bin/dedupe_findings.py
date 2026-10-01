@@ -476,12 +476,11 @@ def main(argv: list[str] | None = None) -> int:
             coverage_gaps=coverage_gaps,
             incomplete=True,
             run_info=run,
-            known=known,
         )
         # findings.json is the public contract (P2.4) — write it every run,
         # empty payload included, so a consumer never has to guess whether a
         # stale file from a previous run is still current.
-        write_findings_json(review_root, [], [], [], [], run_info=run, known=known)
+        write_findings_json(review_root, [], [], [], [], run_info=run)
         print(
             f"Wrote {args.output} (INCOMPLETE: no input findings; "
             f"{len(dispatch_gap_lines)} dispatch gap(s))"
@@ -558,14 +557,12 @@ def main(argv: list[str] | None = None) -> int:
                 run_info=run,
                 redacted_values=redacted_values,
             ),
-            known,
         )
         write_findings_json(
             review_root, merged, manual,
             side_records.unmatched_needs_validation,
             side_records.unmatched_hardening,
             run_info=run,
-            known=known,
         )
         if state_usable:
             save_state(review_root, resolutions=new_resolutions)
@@ -590,7 +587,6 @@ def main(argv: list[str] | None = None) -> int:
         unmatched_hardening=side_records.unmatched_hardening,
         resolutions=render_resolutions,
         run_info=run,
-        known=known,
         redacted_values=redacted_values,
     )
     write_findings_json(
@@ -598,7 +594,6 @@ def main(argv: list[str] | None = None) -> int:
         side_records.unmatched_needs_validation,
         side_records.unmatched_hardening,
         run_info=run,
-        known=known,
     )
     if state_usable:
         save_state(review_root, resolutions=new_resolutions)

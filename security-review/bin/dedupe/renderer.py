@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Iterable
+from typing import Iterable
 
 from .models import (
     FLAG_ATTACHED_WITHOUT_HASH,
@@ -26,9 +26,6 @@ from .models import (
     normalize_discovered_via,
 )
 from .reflow import reflow_markdown
-
-if TYPE_CHECKING:
-    from secret_values import KnownSecrets
 
 
 # ---------------------------------------------------------------------------
@@ -1070,10 +1067,7 @@ def render_manual_review_file(manual: list[MergedFinding], *, resolutions: dict 
 # ---------------------------------------------------------------------------
 
 
-def _write_reflowed(path: Path, text: str, known: KnownSecrets | None = None) -> None:
-    # Before reflow: wrapping could split a value across lines.
-    if known is not None:
-        text, _ = known.redact(text)
+def _write_reflowed(path: Path, text: str) -> None:
     path.write_text(reflow_markdown(text), encoding="utf-8")
 
 
@@ -1092,13 +1086,9 @@ def write_split_report(
     unmatched_hardening: list[HardeningNote] | None = None,
     resolutions: dict | None = None,
     run_info=None,
-    known: KnownSecrets | None = None,
     redacted_values: int = 0,
 ) -> list[Path]:
-    """Write index + per-family detail files. Returns list of written paths.
-
-    `known` redacts every rendered file once more: records are redacted at
-    parse time, but coverage gaps and remembered verdicts come from elsewhere."""
+    """Write index + per-family detail files. Returns list of written paths."""
     details_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
 
@@ -1118,7 +1108,6 @@ def write_split_report(
             resolutions=resolutions,
             redacted_values=redacted_values,
         ),
-        known,
     )
     written.append(output_path)
 
@@ -1126,12 +1115,12 @@ def write_split_report(
     for family, group in sorted(groups.items()):
         slug = _family_slug(family)
         detail_path = details_dir / f"{slug}.md"
-        _write_reflowed(detail_path, render_family_detail(family, group, resolutions=resolutions), known)
+        _write_reflowed(detail_path, render_family_detail(family, group, resolutions=resolutions))
         written.append(detail_path)
 
     if manual:
         mr_path = details_dir / "manual_review.md"
-        _write_reflowed(mr_path, render_manual_review_file(manual, resolutions=resolutions), known)
+        _write_reflowed(mr_path, render_manual_review_file(manual, resolutions=resolutions))
         written.append(mr_path)
 
     return written

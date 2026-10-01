@@ -201,6 +201,14 @@ class DotenvRoutingFailsClosedTests(unittest.TestCase):
         with mock.patch.dict(os.environ, self._failing_git()):
             self.assertEqual(laravel.collect_secrets(sub, [], []).source_files, [])
 
+    def test_inherited_git_dir_does_not_answer_for_the_project(self):
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, other)
+        _git_project(other, tracked=(".env",), untracked=())
+        _git_project(self.root, tracked=(), untracked=(".env",))
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(self.root)}):
+            self.assertEqual(laravel.collect_secrets(self.root, [], []).source_files, [])
+
     def test_tracked_dotenv_symlink_is_skipped(self):
         outside = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, outside)
@@ -294,6 +302,23 @@ class ContextMdCarriesNoSecretTests(unittest.TestCase):
         self.assertIn("'api_key' => '<redacted>'", context)
         self.assertIn("hash_equals('<redacted>', $u->token)", context)
 
+    def test_long_secret_is_redacted_before_the_snippet_is_cut(self):
+        long_secret = "FAKE" + "0123456789" * 16
+        context, _ = self._recon(
+            "laravel",
+            {"require": {"laravel/framework": "^10.0"}},
+            {
+                ".env.prod": f"WEBHOOK_SECRET={long_secret}\n",
+                "app/Providers/AuthServiceProvider.php": (
+                    "<?php\n\nnamespace App\\Providers;\n\nfinal class AuthServiceProvider\n{\n"
+                    "    public function boot() { Gate::define('admin', fn ($u) => "
+                    f"hash_equals('{long_secret}', $u->token)); }}\n}}\n"
+                ),
+            },
+        )
+        self.assertNotIn(long_secret[:20], context)
+        self.assertIn("hash_equals('<redacted>', $u->token)", context)
+
     def test_symfony(self):
         context, secrets = self._recon(
             "symfony",
@@ -306,6 +331,31 @@ class ContextMdCarriesNoSecretTests(unittest.TestCase):
         self._assert_clean(context, secrets, "src/Service/Billing.php",
                            ("config/packages/acme.yaml", 2, None, "aws_access_key"))
         self.assertTrue(secrets.data["app_secret_in_repo"])
+
+
+
+class ContextStructureIsNeverRedactedTests(unittest.TestCase):
+    def test_only_text_fields_are_redacted(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / ".env").write_text("APP_SECRET=FAKEStruct9Login\n", encoding="utf-8")
+            known = recon_inventory.secret_values.known_secret_values(root)
+        item = {
+            "file": "src/Controller/FAKEStruct9Login.php",
+            "handler": "App\\Controller\\FAKEStruct9Login::login",
+            "class": "App\\Controller\\FAKEStruct9Login", "route_name": "FAKEStruct9Login",
+            "identifier": "src/Controller/FAKEStruct9Login.php:12", "path": "/FAKEStruct9Login",
+            "snippet": "hash_equals('FAKEStruct9Login', $t)",
+        }
+        payload = recon_inventory.SectionPayload(
+            status="ok", items=[item], source_files=["src/Controller/FAKEStruct9Login.php"],
+            reason="copied FAKEStruct9Login", warnings=["saw FAKEStruct9Login"])
+        got = recon_inventory._redact_payload(payload, known)
+        for key in ("file", "handler", "class", "route_name", "identifier", "path"):
+            self.assertEqual(got.items[0][key], item[key])
+        self.assertEqual(got.source_files, payload.source_files)
+        self.assertEqual(got.items[0]["snippet"], "hash_equals('<redacted>', $t)")
+        self.assertEqual((got.reason, got.warnings), ("copied <redacted>", ["saw <redacted>"]))
 
 
 if __name__ == "__main__":

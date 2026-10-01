@@ -522,16 +522,42 @@ _IDENTITY_FIELDS = frozenset({
 })
 
 
+# `raw_body` lines the renderer replays as these fields stay verbatim, so the
+# markdown shows the same symbol and kind as findings.json.
+_IDENTITY_FIELD_LINES = frozenset({
+    "sink_kind", "root_cause_family", "enclosing_symbol", "condition_keys",
+    "Severity", "Confidence",
+})
+
+
+def _redact_body(body: str, known) -> tuple[str, int]:
+    lines = body.split("\n")
+    kept: dict[str, str] = {}
+    for i, line in enumerate(lines):
+        m = FIELD_RE.match(line.rstrip())
+        if m is not None and m.group(1).strip() in _IDENTITY_FIELD_LINES:
+            token = f"\0{i}\0"
+            kept[token] = line
+            lines[i] = token
+    # The rest is redacted as one text: a value may span lines.
+    text, n = known.redact("\n".join(lines))
+    for token, line in kept.items():
+        text = text.replace(token, line, 1)
+    return text, n
+
+
 def _redact_record(record, known) -> int:
     parsed = raw = 0
     for f in dataclasses.fields(record):
         if f.name in _IDENTITY_FIELDS:
             continue
         value = getattr(record, f.name)
-        if isinstance(value, str):
+        if f.name == "raw_body":
+            value, n = _redact_body(value, known)
+        elif isinstance(value, str):
             value, n = known.redact(value)
         elif isinstance(value, list) and all(isinstance(v, str) for v in value):
-            value, n = known.redact_obj(value)
+            value, n = known.redact_list(value)
         else:
             continue
         if n:
