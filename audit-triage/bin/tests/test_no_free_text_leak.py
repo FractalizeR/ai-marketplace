@@ -65,7 +65,8 @@ _RECORDS = [_record("confirmed#0", "deadbeef"), _record("confirmed#1", "cafebabe
 def _poisoned_sidecar() -> dict:
     """A v2 sidecar with the marker planted in every free-text field the
     triage-verify.md sidecar contract defines (title,
-    severity_change_rationale, fix_pattern_note, and a location's own `note`)
+    severity_change_rationale, fix_pattern_note, a location's own `note`; a
+    hardening location's `affected_principal` is covered separately below)
     plus an out-of-schema field on the location, to also catch a future
     accidental widening of the location shape."""
     return {
@@ -103,6 +104,20 @@ def _poisoned_confirmed_sidecar() -> dict:
     return {**base, "unit_id": "uconfirmed", "locations": [loc]}
 
 
+def _poisoned_hardening_defect_sidecar() -> dict:
+    """`uconfirmed` plus a hardening note reclassified as defect on the same
+    `cafebabe` hash, its free text poisoned. Today hardening does not vote,
+    so this guards a future change that lets it."""
+    base = _poisoned_confirmed_sidecar()
+    loc = dict(
+        base["locations"][0],
+        record_id="hardening#0",
+        hardening_reclass="defect",
+        affected_principal=_LEAK_MARKER,
+    )
+    return {**base, "locations": [*base["locations"], loc]}
+
+
 class NoFreeTextLeakTests(unittest.TestCase):
     def test_marker_absent_from_serialized_output(self):
         result = bi.emit_verdicts(_RECORDS, {"upoisoned": _poisoned_sidecar()})
@@ -120,6 +135,12 @@ class NoFreeTextLeakTests(unittest.TestCase):
     def test_multiple_sidecars_all_poisoned_still_clean(self):
         sidecars = {"upoisoned": _poisoned_sidecar(), "uconfirmed": _poisoned_confirmed_sidecar()}
         result = bi.emit_verdicts(_RECORDS, sidecars)
+        self.assertNotIn(_LEAK_MARKER, json.dumps(result))
+
+    def test_hardening_defect_free_text_on_a_reaffirmed_hash_stays_out(self):
+        records = [*_RECORDS, _record("hardening#0", "cafebabe")]
+        result = bi.emit_verdicts(records, {"uconfirmed": _poisoned_hardening_defect_sidecar()})
+        self.assertEqual([(e["sink_hash"], e["verdict"]) for e in result["verdicts"]], [("cafebabe", "reaffirmed")])
         self.assertNotIn(_LEAK_MARKER, json.dumps(result))
 
     def test_emitted_index_is_allowed_free_text_but_verdicts_are_not(self):

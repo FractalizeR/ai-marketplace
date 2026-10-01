@@ -30,7 +30,14 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from parse_findings import CONDITION_KEYS, CoverageError, Record, assert_full_coverage  # noqa: E402
+from parse_findings import (  # noqa: E402
+    CONDITION_KEYS,
+    CoverageError,
+    Record,
+    assert_full_coverage,
+    has_precondition_key,
+    needs_reclass_decision,
+)
 
 SIDECAR_VERSION = 2
 
@@ -43,9 +50,16 @@ DISPOSITIONS = ("work_unit", "triage")
 LOCATION_STATUSES = ("confirmed", "changed", "false_positive", "manual_review")
 # Verdicts whose verification says something about exploitability. A
 # hardening note verified `confirmed` only means "the observation is
-# correct", so it neither justifies a work unit nor votes on a hand-back.
+# correct": it justifies a work unit only once the verifier reclassifies it
+# as a defect (`counts_as_real`), and it never votes on a hand-back.
 SUBSTANTIVE_VERDICTS = ("confirmed", "needs_validation")
 _REAL_STATUSES = ("confirmed", "changed")
+
+# Optional location keys of a hardening record's reclassification decision.
+# `null` and an absent key mean the same thing for all three.
+HARDENING_RECLASS_VALUES = ("defect", "observation")
+OBSERVATION_REASONS = ("no_principal_beyond_attacker", "artifact_not_deployed")
+_RECLASS_KEYS = ("hardening_reclass", "affected_principal", "observation_reason")
 
 _UNIT_FILE_RE = re.compile(r"^(crit|high|med|low|triage)-([a-z0-9]+)-([a-z0-9][a-z0-9-]*)\.md$")
 
@@ -92,6 +106,26 @@ def _is_int(value) -> bool:
     # bool is an int subclass; `True` would pass the engine's own
     # `isinstance(..., int)` check as line 1.
     return type(value) is int
+
+
+def _nonblank(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _str_keys(loc: dict) -> list[str]:
+    keys = loc.get("condition_keys")
+    return [k for k in keys if isinstance(k, str)] if isinstance(keys, list) else []
+
+
+def counts_as_real(loc: dict, record: Record) -> bool:
+    """Whether a verified location asserts a defect to fix: `confirmed` or
+    `changed` on a finding/lead, or on a hardening note reclassified as
+    defect. The input of rules 8, 12, 13f and 13h and of the duplicate check."""
+    if loc.get("status") not in _REAL_STATUSES:
+        return False
+    if record.verdict in SUBSTANTIVE_VERDICTS:
+        return True
+    return record.verdict == "hardening" and loc.get("hardening_reclass") == "defect"
 
 
 # ---------------------------------------------------------------------------
@@ -148,6 +182,51 @@ def _check_refute(loc: dict, where: str, project_root: Path | None) -> list[str]
     if text.startswith(_COMMENT_LEADS) and not text.startswith("#["):
         return [f"{where}: rule 6: refute_line {refute_line} of {refute_file} is a comment -- prose is not enforced, cite the code line"]
     return []
+
+
+def _check_hardening_reclass(loc: dict, record: Record, where: str) -> list[str]:
+    """Rules 13a-13e and 13g: the defect/observation decision on a hardening
+    location. Pairing rules run only on well-shaped values, so one bad value
+    is one message."""
+    reclass = loc.get("hardening_reclass")
+    principal = loc.get("affected_principal")
+    reason = loc.get("observation_reason")
+    if record.verdict != "hardening":
+        present = [k for k in _RECLASS_KEYS if loc.get(k) is not None]
+        if present:
+            return [f"{where}: rule 13a: {present} allowed only on a hardening record, this one is {record.verdict}"]
+        return []
+
+    errors: list[str] = []
+    if reclass is not None and reclass not in HARDENING_RECLASS_VALUES:
+        errors.append(f"{where}: rule 13b: hardening_reclass {reclass!r} not one of {list(HARDENING_RECLASS_VALUES)} or null")
+    if reason is not None and reason not in OBSERVATION_REASONS:
+        errors.append(f"{where}: rule 13b: observation_reason {reason!r} not one of {list(OBSERVATION_REASONS)} or null")
+    if principal is not None and not isinstance(principal, str):
+        errors.append(f"{where}: rule 13b: affected_principal must be a string or null")
+    if errors:
+        return errors
+
+    status = loc.get("status")
+    if reclass is None and status != "false_positive" and needs_reclass_decision(record):
+        errors.append(
+            f"{where}: rule 13c: hardening record with a precondition flag or key needs hardening_reclass "
+            f"defect or observation (status {status})"
+        )
+    if reclass == "defect" and status == "false_positive":
+        errors.append(f"{where}: rule 13d: hardening_reclass defect contradicts status false_positive -- use observation or drop it")
+    if reclass == "defect" and not _nonblank(principal):
+        errors.append(f"{where}: rule 13e: hardening_reclass defect needs a non-empty affected_principal")
+    if principal is not None and reclass != "defect":
+        errors.append(f"{where}: rule 13e: affected_principal is allowed only with hardening_reclass defect")
+    if reclass == "observation":
+        if reason is None:
+            errors.append(f"{where}: rule 13g: hardening_reclass observation needs observation_reason in {list(OBSERVATION_REASONS)}")
+        if not _nonblank(loc.get("note")):
+            errors.append(f"{where}: rule 13g: hardening_reclass observation needs a non-empty note")
+    elif reason is not None:
+        errors.append(f"{where}: rule 13g: observation_reason is allowed only with hardening_reclass observation")
+    return errors
 
 
 def _validate_location(loc, unit_id: str, idx: int, records_by_id: dict[str, Record], project_root: Path | None) -> list[str]:
@@ -213,6 +292,10 @@ def _validate_location(loc, unit_id: str, idx: int, records_by_id: dict[str, Rec
     elif "refute_file" in loc or "refute_line" in loc:
         errors.append(f"{where}: rule 6: refute_file/refute_line are allowed only with verdict_candidate rejected")
 
+    # Rule 13; an unknown record_id is already a rule-3 violation.
+    if record is not None:
+        errors.extend(_check_hardening_reclass(loc, record, where))
+
     return errors
 
 
@@ -224,7 +307,7 @@ def validate_sidecar(
     tickets_root: Path,
     project_root: Path | None,
 ) -> list[str]:
-    """Rules 1-10 and 12 (minus rule 10's cross-sidecar uniqueness) for one unit's
+    """Rules 1-10, 12 and 13 (minus rule 10's cross-sidecar uniqueness) for one unit's
     sidecar against the records `grouping.json` assigned to it. Returns
     every violation found; `[]` means valid."""
     if not isinstance(sidecar, dict):
@@ -282,26 +365,27 @@ def validate_sidecar(
     for idx, loc in enumerate(locations):
         errors.extend(_validate_location(loc, unit_id, idx, records_by_id, project_root))
 
-    # Rules 8-9, 12: disposition <-> statuses <-> severity <-> filename prefix.
+    # Rules 8-9, 12, 13f, 13h: disposition <-> statuses <-> severity <-> filename prefix.
     unit_file = sidecar.get("unit_file")
     unit_file = unit_file if isinstance(unit_file, str) else ""
     m = _UNIT_FILE_RE.match(unit_file)
     prefix = m.group(1) if m else None
     severity_after = sidecar.get("severity_after")
-    real_substantive = [
-        (loc["record_id"], loc["status"], records_by_id[loc["record_id"]].verdict)
+    real = [
+        (loc, records_by_id[loc["record_id"]])
         for loc in locations
         if isinstance(loc, dict)
-        and loc.get("status") in _REAL_STATUSES
         and isinstance(loc.get("record_id"), str)
         and loc["record_id"] in records_by_id
-        and records_by_id[loc["record_id"]].verdict in SUBSTANTIVE_VERDICTS
+        and counts_as_real(loc, records_by_id[loc["record_id"]])
     ]
+    hardening_only = bool(real) and all(r.verdict == "hardening" for _, r in real)
     if disposition == "work_unit":
-        if not real_substantive:
+        if not real:
             errors.append(
                 f"{unit_id}: rule 8: work_unit needs at least one confirmed or changed location on a "
-                f"confirmed/needs_validation record (a hardening note does not count) -- re-file as triage"
+                f"confirmed/needs_validation record or on a hardening record reclassified as defect "
+                f"(a hardening note without hardening_reclass defect does not count) -- re-file as triage"
             )
         if severity_after not in SEVERITIES:
             errors.append(f"{unit_id}: rule 8: work_unit needs severity_after in {list(SEVERITIES)}, got {severity_after!r}")
@@ -310,15 +394,34 @@ def validate_sidecar(
                 f"{unit_id}: rule 8: unit_file prefix {prefix!r} != {SEVERITY_PREFIX[severity_after]!r} "
                 f"for severity_after {severity_after}"
             )
+        if hardening_only and not _nonblank(sidecar.get("severity_change_rationale")):
+            errors.append(
+                f"{unit_id}: rule 13f: work_unit whose real locations are all hardening defects needs a "
+                f"non-empty severity_change_rationale (the audit gave no severity)"
+            )
+        if hardening_only and severity_after == "Critical":
+            # The audit's keys count too: an `other:` key never reaches the
+            # sidecar (rule 7), so the sidecar alone would not see it.
+            with_precondition = sorted(
+                r.record_id for loc, r in real
+                if has_precondition_key(set(r.condition_keys) | set(_str_keys(loc)))
+            )
+            if with_precondition:
+                errors.append(
+                    f"{unit_id}: rule 13h: severity_after Critical on a unit of hardening defects whose "
+                    f"precondition keys (audit or verified) lower the tier: {with_precondition} -- at most High; "
+                    f"a real Critical is a question for the user"
+                )
     elif disposition == "triage":
         if severity_after is not None:
             errors.append(f"{unit_id}: rule 9: triage needs severity_after null, got {severity_after!r}")
         if prefix is not None and prefix != TRIAGE_PREFIX:
             errors.append(f"{unit_id}: rule 9: triage unit_file prefix must be {TRIAGE_PREFIX!r}, got {prefix!r}")
-        for rid, status, verdict in real_substantive:
+        for loc, r in real:
+            what = "hardening record reclassified as defect" if r.verdict == "hardening" else f"{r.verdict} record"
             errors.append(
-                f"{unit_id}/{rid}: rule 12: status {status} on a {verdict} record in a triage unit -- "
-                f"promote it in Phase 4.5 — confirmed findings/leads may not stay in a triage bucket"
+                f"{unit_id}/{r.record_id}: rule 12: status {loc['status']} on a {what} in a triage unit -- "
+                f"promote it in Phase 4.5 — confirmed findings/leads and hardening defects may not stay in a triage bucket"
             )
 
     # Rule 10 (per sidecar half).
@@ -390,9 +493,12 @@ def validate_all(
 # needs_validation lead on the same snippet; two leads with different
 # sink_kind), so a hash's verdict is decided over ALL substantive records
 # carrying it -- a `rejected` NV must never mark the confirmed finding it
-# shares a hash with. Hardening records sharing the hash are neutral: their
+# shares a hash with. Hardening records sharing the hash do not vote: their
 # `confirmed` means "the observation is correct", and the engine reads
-# `reaffirmed` as lifting an earlier `rejected` on that hash.
+# `reaffirmed` as lifting an earlier `rejected` on that hash. One exception
+# holds a verdict back: a hardening note reclassified as a real defect turns
+# a `rejected` into withheld, or the next audit would mark the note attached
+# to that finding "previously rejected" too.
 # Only structural fields cross this boundary; free text never does.
 # ---------------------------------------------------------------------------
 
@@ -462,10 +568,11 @@ def emit_verdicts(records: list[Record], sidecars: dict) -> dict:
     """Build `{"verdicts": [...], "conflicts": [hash...], "withheld": [hash...]}`.
 
     Per `sink_hash` (over every confirmed/needs_validation record in
-    findings.json with that hash; hardening records are ignored, and a hash
+    findings.json with that hash; hardening records do not vote, and a hash
     carried only by hardening records is withheld):
     - `rejected`   -- all verified, all `false_positive` + `rejected`, one
-                      refute_file/refute_line between them;
+                      refute_file/refute_line between them, and no hardening
+                      record on the hash verified as a real defect;
     - `reaffirmed` -- all verified and all `confirmed`;
     - conflict     -- verified records disagree (`confirmed`/`changed` vs
                       `false_positive`, or rejected with different refute);
@@ -479,12 +586,15 @@ def emit_verdicts(records: list[Record], sidecars: dict) -> dict:
     loc_of = _location_index(records, sidecars)
     by_hash: dict[str, list[Record]] = {}
     all_hashes: set[str] = set()
+    defect_hashes: set[str] = set()
     for r in records:
         if not r.sink_hash or r.sink_hash == _NOHASH:
             continue
         all_hashes.add(r.sink_hash)
         if r.verdict in SUBSTANTIVE_VERDICTS:
             by_hash.setdefault(r.sink_hash, []).append(r)
+        elif r.verdict == "hardening" and r.record_id in loc_of and counts_as_real(loc_of[r.record_id], r):
+            defect_hashes.add(r.sink_hash)
 
     verdicts: list[dict] = []
     conflicts: list[str] = []
@@ -496,6 +606,8 @@ def emit_verdicts(records: list[Record], sidecars: dict) -> dict:
             withheld.append(sink_hash)
             continue
         outcome, fields = _decide_hash(locs, all_verified=len(locs) == len(hash_records))
+        if outcome == "verdict" and fields["verdict"] == "rejected" and sink_hash in defect_hashes:
+            outcome = "withheld"
         if outcome == "conflict":
             conflicts.append(sink_hash)
         elif outcome == "withheld":
@@ -544,6 +656,57 @@ def _status_counts(locs: list[dict]) -> str:
 
 def _verified_keys(locs: list[dict]) -> list[str]:
     return sorted({k for loc in locs for k in (loc.get("condition_keys") or []) if isinstance(k, str)})
+
+
+def _reclass_suffix(loc: dict | None) -> str:
+    reclass = (loc or {}).get("hardening_reclass")
+    if reclass == "defect":
+        return f" (hardening → defect; affected: {_cell(loc.get('affected_principal'))})"
+    if reclass == "observation":
+        return f" (hardening → observation: {_cell(loc.get('observation_reason'))})"
+    return ""
+
+
+def duplicate_work_unit_locations(records: list[Record], sidecars: dict, grouping: dict) -> list[tuple[str, int, list[str]]]:
+    """`(sink_file, sink_line, [unit_id, ...])` for every verified location
+    that real locations of more than one work unit share. Keyed by the
+    sidecar's own (actual) location; file-level ones (`sink_line <= 0`, no
+    file) and locations that are not real are not compared."""
+    by_id = {r.record_id: r for r in records}
+    units_at: dict[tuple[str, int], set[str]] = {}
+    for unit_id, sidecar in sidecars.items():
+        if unit_id not in grouping or not isinstance(sidecar, dict) or sidecar.get("disposition") != "work_unit":
+            continue
+        for loc in sidecar.get("locations") or []:
+            if not isinstance(loc, dict):
+                continue
+            record = by_id.get(loc.get("record_id"))
+            if record is None or not counts_as_real(loc, record):
+                continue
+            sink_file, sink_line = loc.get("sink_file"), loc.get("sink_line")
+            if not isinstance(sink_file, str) or not sink_file or not _is_int(sink_line) or sink_line <= 0:
+                continue
+            units_at.setdefault((sink_file, sink_line), set()).add(unit_id)
+    return [(f, line, sorted(units)) for (f, line), units in sorted(units_at.items()) if len(units) > 1]
+
+
+def spot_check_rows(records: list[Record], sidecars: dict) -> list[str]:
+    """record_ids Phase 6 re-checks: every verified hardening record that
+    needed a reclassification decision but did not become real, and every
+    real hardening defect whose audit precondition the verifier dropped (no
+    precondition key left among its verified condition_keys)."""
+    loc_of = _location_index(records, sidecars)
+    out: list[str] = []
+    for r in records:
+        loc = loc_of.get(r.record_id)
+        if loc is None or r.verdict != "hardening":
+            continue
+        if counts_as_real(loc, r):
+            if has_precondition_key(r.condition_keys) and not has_precondition_key(_str_keys(loc)):
+                out.append(r.record_id)
+        elif needs_reclass_decision(r):
+            out.append(r.record_id)
+    return out
 
 
 def _record_detail(r: Record) -> str:
@@ -607,7 +770,7 @@ def emit_index(
                 continue
             out.append(
                 f"- `{r.record_id}` {r.verdict} `{_verified_loc_str(r, loc)}` {_cell(r.sink_kind)} — {_cell(_record_detail(r))} "
-                f"— **{_cell(loc.get('status'))}**: {_cell(loc.get('note'))}"
+                f"— **{_cell(loc.get('status'))}**{_reclass_suffix(loc)}: {_cell(loc.get('note'))}"
             )
         out.append("")
         return out
@@ -623,12 +786,20 @@ def emit_index(
     root_line = f"`{project_root}`" if project_root else "unknown"
     if isinstance(resolved, list) and len(resolved) == 2:
         root_line += f" (sink files resolved: {resolved[0]}/{resolved[1]})"
+    hardening_locs = [(loc_of[r.record_id], r) for r in records if r.verdict == "hardening" and r.record_id in loc_of]
+    defects = [(loc, r) for loc, r in hardening_locs if loc.get("hardening_reclass") == "defect"]
+    observations = sum(1 for loc, _ in hardening_locs if loc.get("hardening_reclass") == "observation")
+    spot_check = spot_check_rows(records, sidecars)
+    duplicates = duplicate_work_unit_locations(records, sidecars, grouping)
     lines += [
         f"- audit_root: `{header.get('audit_root') or 'unknown'}`",
         f"- findings_json_sha256: `{header.get('findings_json_sha256') or 'unknown'}`",
         f"- project_root: {root_line}",
         "- records: " + ", ".join(f"{v} {counts[v]}" for v in counts),
         f"- units: work_unit {len(work)}, triage {len(triage)}, pending {len(pending)}",
+        f"- hardening: needs decision {sum(1 for r in records if needs_reclass_decision(r))}, "
+        f"defect {len(defects)} (real {sum(1 for loc, r in defects if counts_as_real(loc, r))}), "
+        f"observation {observations}, spot-check {len(spot_check)}",
         "",
     ]
 
@@ -685,7 +856,40 @@ def emit_index(
         lines.append("None.")
     lines.append("")
 
-    # 5. Traceability.
+    # 5. Hardening decisions Phase 6 re-checks against the code.
+    lines += ["## Precondition hardening to spot-check", ""]
+    if spot_check:
+        for rid in spot_check:
+            r = by_id[rid]
+            loc = loc_of[rid]
+            sidecar = sidecars.get(unit_of.get(rid, ""), {})
+            reclass = loc.get("hardening_reclass")
+            if reclass == "defect":
+                decision = f"defect (affected: {_cell(loc.get('affected_principal'))})"
+            elif reclass == "observation":
+                decision = f"observation ({_cell(loc.get('observation_reason'))})"
+            else:
+                decision = "none"
+            why = "precondition dropped by verification" if counts_as_real(loc, r) else "not real"
+            lines.append(
+                f"- `{rid}` `{_verified_loc_str(r, loc)}` in `{sidecar.get('unit_file')}` — {why}; "
+                f"status **{_cell(loc.get('status'))}**, decision {decision}; condition_keys "
+                f"{_cell(', '.join(r.condition_keys))} → {_cell(', '.join(_verified_keys([loc])))} — {_cell(loc.get('note'))}"
+            )
+    else:
+        lines.append("None.")
+    lines.append("")
+
+    # 6. Real locations shared by more than one work unit.
+    lines += ["## Possible duplicate work units", ""]
+    if duplicates:
+        for sink_file, sink_line, units in duplicates:
+            lines.append(f"- `{sink_file}:{sink_line}` — " + ", ".join(f"`{sidecars[u].get('unit_file')}`" for u in units))
+    else:
+        lines.append("None.")
+    lines.append("")
+
+    # 7. Traceability.
     lines += [
         "## Traceability: record -> unit",
         "",
@@ -704,6 +908,8 @@ def emit_index(
             unit_cell = f"`{sidecar.get('unit_file')}`"
         loc = loc_of.get(r.record_id)
         status = loc.get("status") if loc else "pending"
+        if loc and loc.get("hardening_reclass") in HARDENING_RECLASS_VALUES:
+            status = f"{status} · {loc['hardening_reclass']}"
         verified_keys = ", ".join(_verified_keys([loc])) if loc else ""
         ck = f"{_cell(', '.join(r.condition_keys))} → {_cell(verified_keys)}"
         lines.append(
@@ -713,7 +919,7 @@ def emit_index(
         )
     lines.append("")
 
-    # 6. Pending verification.
+    # 8. Pending verification.
     lines += ["## Pending verification", ""]
     if pending:
         for u in pending:
@@ -722,7 +928,7 @@ def emit_index(
         lines.append("None.")
     lines.append("")
 
-    # 7. Prior-run resolutions.
+    # 9. Prior-run resolutions.
     prior = [r for r in records if r.prior_resolution]
     if prior:
         lines += [
@@ -740,7 +946,7 @@ def emit_index(
             )
         lines.append("")
 
-    # 8. Verdict hand-back.
+    # 10. Verdict hand-back.
     hand_back = emit_verdicts(records, sidecars)
     by_verdict: dict[str, int] = {}
     for e in hand_back["verdicts"]:
@@ -920,6 +1126,14 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Warning: {len(verdicts_result['conflicts'])} sink_hash(es) with conflicting verification "
             f"across their records, not handed back: {verdicts_result['conflicts']}",
+            file=sys.stderr,
+        )
+    duplicates = duplicate_work_unit_locations(records, sidecars, grouping)
+    if duplicates:
+        listed = "; ".join(f"{f}:{line} ({', '.join(units)})" for f, line, units in duplicates)
+        print(
+            f"Warning: {len(duplicates)} location(s) verified real in more than one work unit "
+            f"(possible duplicate units -- merge them or justify in Phase 6): {listed}",
             file=sys.stderr,
         )
     print(f"Wrote {index_path}")

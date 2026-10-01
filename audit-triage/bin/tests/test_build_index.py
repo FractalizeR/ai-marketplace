@@ -1,5 +1,5 @@
 """Tests for build_index.py -- validate_sidecar / validate_all (sidecar
-contract v2, rules 1-12), emit_verdicts, emit_index (INDEX.md v2), and the
+contract v2, rules 1-13), emit_verdicts, emit_index (INDEX.md v2), and the
 CLI that wires them to a triage run's .work/ artifacts.
 
 Sidecar fixtures follow agents/triage-verify.md's OUTPUT CONTRACT (v2):
@@ -532,6 +532,40 @@ class EmitVerdictsTests(_E2EFixture):
         self.assertEqual(result["verdicts"], [])
         self.assertIn("cb6923b3", result["withheld"])
 
+    def test_real_hardening_defect_holds_a_rejection_back(self):
+        rejected = _loc(self.recs["confirmed#3"], "false_positive", "rejected", refute_file="src/Token.php", refute_line=1)
+        defect = _loc(self.recs["hardening#0"], "confirmed", "reaffirmed", hardening_reclass="defect", affected_principal="x")
+        result = bi.emit_verdicts(self.records, _bare(rejected, defect))
+        self.assertEqual(result["verdicts"], [])
+        self.assertIn("33c924c1", result["withheld"])
+        self.assertEqual(result["conflicts"], [])
+
+    def test_hardening_that_is_not_a_real_defect_leaves_the_rejection(self):
+        rejected = _loc(self.recs["confirmed#3"], "false_positive", "rejected", refute_file="src/Token.php", refute_line=1)
+        for name, note in {
+            "observation": _loc(self.recs["hardening#0"], "confirmed", "reaffirmed", hardening_reclass="observation",
+                                observation_reason="no_principal_beyond_attacker"),
+            "defect but manual_review": _loc(self.recs["hardening#0"], "manual_review", hardening_reclass="defect",
+                                             affected_principal="x"),
+        }.items():
+            with self.subTest(name):
+                result = bi.emit_verdicts(self.records, _bare(rejected, note))
+                self.assertEqual([(e["sink_hash"], e["verdict"]) for e in result["verdicts"]], [("33c924c1", "rejected")])
+
+    def test_real_hardening_defect_does_not_block_a_reaffirmation(self):
+        sidecars = _bare(
+            _loc(self.recs["confirmed#3"], "confirmed", "reaffirmed"),
+            _loc(self.recs["hardening#0"], "confirmed", "reaffirmed", hardening_reclass="defect", affected_principal="x"),
+        )
+        result = bi.emit_verdicts(self.records, sidecars)
+        self.assertEqual([(e["sink_hash"], e["verdict"]) for e in result["verdicts"]], [("33c924c1", "reaffirmed")])
+
+    def test_hash_carried_only_by_a_hardening_defect_is_withheld(self):
+        sidecars = _bare(_loc(self.recs["hardening#1"], "confirmed", "reaffirmed", hardening_reclass="defect", affected_principal="x"))
+        result = bi.emit_verdicts(self.records, sidecars)
+        self.assertEqual(result["verdicts"], [])
+        self.assertIn("cb6923b3", result["withheld"])
+
     def test_false_positive_closed_outside_repo_is_withheld(self):
         sidecars = _bare(_loc(self.recs["hardening#1"], "false_positive", None, condition_keys=["admin_only"]))
         result = bi.emit_verdicts(self.records, sidecars)
@@ -769,6 +803,21 @@ class EmitIndexTests(_E2EFixture):
         self.assertIn("  - `809bd41e`: `confirmed#1`, `needs_validation#0`", hand_back)
         self.assertIn("- Withheld (not sent, not an error): 3", hand_back)
 
+    def test_discovered_via_for_leads_and_hardening_notes(self):
+        rows = _trace_rows(self.index())
+        col = TRACE_COLUMNS.index("discovered_via")
+        self.assertEqual(rows["needs_validation#0"][col], "checklist:injection.md")
+        self.assertEqual(rows["hardening#0"][col], "checklist:crypto.md")
+        self.assertEqual(rows["hardening#1"][col], "checklist:other.md")
+
+    def test_no_reclass_fields_no_reclass_markers(self):
+        text = self.index()
+        self.assertNotIn(" · ", _section(text, "Traceability"))
+        self.assertNotIn("(hardening →", text)
+        self.assertIn("- hardening: needs decision 0, defect 0 (real 0), observation 0, spot-check 0", text)
+        self.assertIn("None.", _section(text, "Precondition hardening to spot-check"))
+        self.assertIn("None.", _section(text, "Possible duplicate work units"))
+
     def test_no_prior_resolution_section_on_a_fresh_run(self):
         self.assertFalse(any(r.prior_resolution for r in self.records))
         self.assertNotIn("## Prior-run resolutions", self.index())
@@ -898,6 +947,26 @@ class BuildIndexCliTests(unittest.TestCase):
         payload = json.loads((self.work / "verdicts.json").read_text(encoding="utf-8"))
         self.assertNotIn("809bd41e", [e["sink_hash"] for e in payload["verdicts"]])
 
+    def test_duplicate_work_unit_location_warns_and_exits_0(self):
+        # u2crypto's confirmed#2 verified at the sink u1injection also holds.
+        sidecars = valid_sidecars(self.recs)
+        next(l for l in sidecars["u2crypto"]["locations"] if l["record_id"] == "confirmed#2").update(
+            sink_file="src/Repo.php", sink_line=42
+        )
+        self.prepare(sidecars)
+        rc, _, err = _run_bi([str(self.tickets_root)])
+        self.assertEqual(rc, 0, msg=err)
+        self.assertIn("Warning: 1 location(s) verified real in more than one work unit", err)
+        self.assertIn("src/Repo.php:42 (u1injection, u2crypto)", err)
+        dup = _section((self.tickets_root / "INDEX.md").read_text(encoding="utf-8"), "Possible duplicate work units")
+        self.assertIn(f"- `src/Repo.php:42` — `{UNIT_FILES['u1injection']}`, `{UNIT_FILES['u2crypto']}`", dup)
+
+    def test_no_duplicate_warning_on_the_valid_set(self):
+        self.prepare()
+        rc, _, err = _run_bi([str(self.tickets_root)])
+        self.assertEqual(rc, 0, msg=err)
+        self.assertNotIn("more than one work unit", err)
+
     def test_missing_project_root_fails_only_on_rejected(self):
         self.prepare(project_root=False)
         rc, _, err = _run_bi([str(self.tickets_root)])
@@ -1017,6 +1086,348 @@ class FullCliChainTests(unittest.TestCase):
                 "--project-root", str(project_root),
             )
             self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Hardening reclassification (rule 13, the widened rules 8/12, the INDEX
+# spot-check and duplicate sections) over synthetic records -- the e2e
+# fixture has no hardening note carrying a condition key.
+# ---------------------------------------------------------------------------
+
+_FLAG = pf.FLAG_HARDENING_WITH_PRECONDITION
+
+
+def _rec(record_id: str, n: int, *, keys=(), flags=()) -> pf.Record:
+    return pf.Record(
+        record_id=record_id,
+        verdict=record_id.split("#")[0],
+        sink_hash=f"{n:08x}",
+        sink_file=f"src/Example/F{n}.php",
+        sink_line=10 + n,
+        sink_kind="missing_authz",
+        root_cause_family="authz",
+        enclosing_symbol=f"Example\\F{n}::run",
+        condition_keys=tuple(keys),
+        flags=tuple(flags),
+    )
+
+
+SYN_RECORDS = [
+    _rec("hardening#0", 1, keys=["needs_trusted_integration_compromise"], flags=[_FLAG]),
+    _rec("hardening#1", 2, keys=["other:synthetic_precondition"]),  # predates the flag
+    _rec("hardening#2", 3, keys=["needs_separate_primitive"]),
+    _rec("hardening#3", 4, keys=["admin_only"], flags=[_FLAG]),
+    _rec("hardening#4", 5, keys=["internal_network_only"], flags=[_FLAG]),
+    _rec("hardening#5", 6, keys=["deployment_control_not_in_source"], flags=[_FLAG]),
+    _rec("confirmed#0", 7),
+    _rec("needs_validation#0", 8),
+]
+SYN = {r.record_id: r for r in SYN_RECORDS}
+SYN_GROUPING = {
+    "hdefect": ["hardening#0", "hardening#1"],
+    "hplain": ["hardening#2"],
+    "hrest": ["hardening#3", "hardening#4", "hardening#5"],
+    "cfinding": ["confirmed#0"],
+    "nlead": ["needs_validation#0"],
+}
+
+
+def _defect(rid, status="confirmed", candidate="reaffirmed", **extra):
+    return _loc(SYN[rid], status, candidate, hardening_reclass="defect", affected_principal="another tenant (synthetic)", **extra)
+
+
+def syn_sidecars() -> dict[str, dict]:
+    """Valid: hdefect is a work unit of two hardening defects (hardening#0
+    keeps its precondition key, hardening#1's `other:` key is dropped);
+    hrest holds an observation, a false_positive and a defect left
+    manual_review."""
+    return {
+        "hdefect": _sidecar(
+            "hdefect", "work_unit", unit_file="med-hdefect-synthetic.md", severity_before=None, severity_after="Medium",
+            rationale="needs a shared integration key (synthetic)",
+            locations=[_defect("hardening#0", condition_keys=["needs_trusted_integration_compromise"]), _defect("hardening#1")],
+        ),
+        "hplain": _sidecar(
+            "hplain", "triage", unit_file="triage-hplain-synthetic.md", severity_before=None, severity_after=None,
+            locations=[_loc(SYN["hardening#2"], "confirmed", "reaffirmed", condition_keys=["needs_separate_primitive"])],
+        ),
+        "hrest": _sidecar(
+            "hrest", "triage", unit_file="triage-hrest-synthetic.md", severity_before=None, severity_after=None,
+            locations=[
+                _loc(SYN["hardening#3"], "confirmed", "reaffirmed", note="only the caller's own record (synthetic)",
+                     hardening_reclass="observation", observation_reason="no_principal_beyond_attacker"),
+                _loc(SYN["hardening#4"], "false_positive", None, note="closed by the ingress (synthetic)",
+                     condition_keys=["internal_network_only"]),
+                _defect("hardening#5", "manual_review", None, note="what to check: the deployed value (synthetic)"),
+            ],
+        ),
+        "cfinding": _sidecar(
+            "cfinding", "work_unit", unit_file="high-cfinding-synthetic.md", severity_before="High", severity_after="High",
+            locations=[_loc(SYN["confirmed#0"], "confirmed", "reaffirmed")],
+        ),
+        "nlead": _sidecar(
+            "nlead", "triage", unit_file="triage-nlead-synthetic.md", severity_before=None, severity_after=None,
+            locations=[_loc(SYN["needs_validation#0"], "manual_review")],
+        ),
+    }
+
+
+class HardeningReclassTests(unittest.TestCase):
+    def violations(self, sidecars, grouping=None) -> list[str]:
+        with tempfile.TemporaryDirectory() as td:
+            for s in sidecars.values():
+                (Path(td) / s["unit_file"]).write_text("synthetic\n", encoding="utf-8")
+            return bi.validate_all(sidecars, grouping or SYN_GROUPING, SYN_RECORDS, Path(td), None)
+
+    assertRule = _E2EFixture.assertRule
+    loc_of = staticmethod(_E2EFixture.loc_of)
+
+    def rule13(self, sidecars) -> list[str]:
+        return [v for v in self.violations(sidecars) if "rule 13" in v]
+
+    def promote(self, s: dict, unit_id: str, severity: str, *, rationale="synthetic rationale"):
+        prefix = bi.SEVERITY_PREFIX[severity]
+        s.update(disposition="work_unit", severity_after=severity, severity_change_rationale=rationale,
+                 unit_file=f"{prefix}-{unit_id}-synthetic.md")
+
+    def test_valid_set_has_no_violations(self):
+        self.assertEqual(self.violations(syn_sidecars()), [])
+
+    def test_counts_as_real(self):
+        h, c = SYN["hardening#2"], SYN["confirmed#0"]
+        self.assertTrue(bi.counts_as_real({"status": "confirmed"}, c))
+        self.assertTrue(bi.counts_as_real({"status": "changed", "hardening_reclass": "defect"}, h))
+        self.assertFalse(bi.counts_as_real({"status": "confirmed"}, h))
+        self.assertFalse(bi.counts_as_real({"status": "confirmed", "hardening_reclass": "observation"}, h))
+        self.assertFalse(bi.counts_as_real({"status": "manual_review", "hardening_reclass": "defect"}, h))
+
+    def test_rule13a_fields_on_a_non_hardening_record(self):
+        for key, value in (("hardening_reclass", "defect"), ("affected_principal", "x"), ("observation_reason", "artifact_not_deployed")):
+            with self.subTest(key):
+                sidecars = syn_sidecars()
+                self.loc_of(sidecars["cfinding"], "confirmed#0")[key] = value
+                self.assertRule(self.violations(sidecars), "13a", "cfinding/confirmed#0", key)
+                self.loc_of(sidecars["cfinding"], "confirmed#0")[key] = None
+                self.assertEqual(self.violations(sidecars), [])
+
+    def test_rule13b_bad_values(self):
+        sidecars = syn_sidecars()
+        self.loc_of(sidecars["hdefect"], "hardening#0")["hardening_reclass"] = "promoted"
+        self.loc_of(sidecars["hrest"], "hardening#3")["observation_reason"] = "defense_in_depth"
+        self.loc_of(sidecars["hdefect"], "hardening#1")["affected_principal"] = 7
+        v = self.violations(sidecars)
+        self.assertRule(v, "13b", "hdefect/hardening#0", "hardening_reclass")
+        self.assertRule(v, "13b", "hrest/hardening#3", "observation_reason")
+        self.assertRule(v, "13b", "hdefect/hardening#1", "affected_principal")
+
+    def test_rule13c_decision_required_by_flag_or_key(self):
+        sidecars = syn_sidecars()
+        sidecars["hdefect"].update(disposition="triage", severity_after=None, unit_file="triage-hdefect-synthetic.md")
+        for rid in ("hardening#0", "hardening#1"):
+            loc = self.loc_of(sidecars["hdefect"], rid)
+            del loc["hardening_reclass"], loc["affected_principal"]
+        loc = self.loc_of(sidecars["hrest"], "hardening#3")
+        loc.update(hardening_reclass=None, observation_reason=None)  # null == absent
+        v = self.violations(sidecars)
+        self.assertRule(v, "13c", "hdefect/hardening#0")
+        self.assertRule(v, "13c", "hdefect/hardening#1")  # `other:` key, no flag
+        self.assertRule(v, "13c", "hrest/hardening#3")
+        self.assertEqual(len([x for x in v if "rule 13c:" in x]), 3, msg=v)
+
+    def test_rule13c_not_required_without_flag_or_precondition_key(self):
+        sidecars = syn_sidecars()
+        self.assertNotIn("hardening_reclass", self.loc_of(sidecars["hplain"], "hardening#2"))
+        self.assertEqual(self.rule13(sidecars), [])
+
+    def test_false_positive_on_a_flagged_note_needs_no_decision(self):
+        loc = self.loc_of(syn_sidecars()["hrest"], "hardening#4")
+        self.assertEqual((loc["status"], loc.get("hardening_reclass")), ("false_positive", None))
+        self.assertEqual(self.violations(syn_sidecars()), [])
+
+    def test_rule13d_defect_on_a_false_positive(self):
+        sidecars = syn_sidecars()
+        self.loc_of(sidecars["hrest"], "hardening#4").update(hardening_reclass="defect", affected_principal="x")
+        self.assertRule(self.violations(sidecars), "13d", "hrest/hardening#4", "false_positive")
+
+    def test_rule13e_affected_principal_pairs_with_defect(self):
+        for value in (None, "  "):
+            with self.subTest(principal=value):
+                sidecars = syn_sidecars()
+                self.loc_of(sidecars["hdefect"], "hardening#0")["affected_principal"] = value
+                self.assertRule(self.violations(sidecars), "13e", "hdefect/hardening#0", "non-empty affected_principal")
+        sidecars = syn_sidecars()
+        del self.loc_of(sidecars["hdefect"], "hardening#1")["affected_principal"]
+        self.assertRule(self.violations(sidecars), "13e", "hdefect/hardening#1")
+        sidecars = syn_sidecars()
+        self.loc_of(sidecars["hrest"], "hardening#3")["affected_principal"] = "x"
+        self.assertRule(self.violations(sidecars), "13e", "hrest/hardening#3", "only with hardening_reclass defect")
+
+    def test_rule13f_hardening_only_work_unit_needs_a_rationale(self):
+        sidecars = syn_sidecars()
+        sidecars["hdefect"]["severity_change_rationale"] = " "
+        self.assertRule(self.violations(sidecars), "13f", "hdefect", "severity_change_rationale")
+        # A unit that holds a real finding keeps the old rule.
+        sidecars = syn_sidecars()
+        sidecars["cfinding"]["severity_change_rationale"] = ""
+        self.assertEqual(self.violations(sidecars), [])
+
+    def test_rule13g_observation_needs_reason_and_note(self):
+        sidecars = syn_sidecars()
+        self.loc_of(sidecars["hrest"], "hardening#3").update(observation_reason=None, note=" ")
+        v = self.violations(sidecars)
+        self.assertRule(v, "13g", "hrest/hardening#3", "observation_reason")
+        self.assertRule(v, "13g", "hrest/hardening#3", "note")
+        sidecars = syn_sidecars()
+        self.loc_of(sidecars["hdefect"], "hardening#0")["observation_reason"] = "artifact_not_deployed"
+        self.assertRule(self.violations(sidecars), "13g", "hdefect/hardening#0", "only with hardening_reclass observation")
+
+    def test_rule13h_critical_with_a_verified_precondition_key(self):
+        sidecars = syn_sidecars()
+        s = sidecars["hplain"]
+        self.promote(s, "hplain", "Critical")
+        s["locations"] = [_defect("hardening#2", condition_keys=["admin_only"])]
+        self.assertRule(self.violations(sidecars), "13h", "hplain", "hardening#2")
+
+    def test_rule13h_critical_with_only_an_audit_other_key(self):
+        sidecars = syn_sidecars()
+        s = sidecars["hdefect"]
+        self.promote(s, "hdefect", "Critical")
+        self.loc_of(s, "hardening#0").update(hardening_reclass="observation", observation_reason="no_principal_beyond_attacker",
+                                              affected_principal=None)
+        v = self.violations(sidecars)
+        self.assertRule(v, "13h", "hdefect", "hardening#1")
+        self.assertEqual([x for x in v if "rule 13h" not in x], [])
+
+    def test_rule13h_silent_without_precondition_or_below_critical(self):
+        sidecars = syn_sidecars()
+        s = sidecars["hplain"]
+        self.promote(s, "hplain", "Critical")
+        s["locations"] = [_defect("hardening#2")]  # audit: needs_separate_primitive only
+        self.assertEqual(self.violations(sidecars), [])
+        sidecars = syn_sidecars()
+        self.promote(sidecars["hdefect"], "hdefect", "High")
+        self.assertEqual(self.violations(sidecars), [])
+
+    def test_rule13h_not_applied_to_a_unit_holding_a_finding(self):
+        grouping = {**SYN_GROUPING, "hdefect": [*SYN_GROUPING["hdefect"], "confirmed#0"]}
+        del grouping["cfinding"]
+        sidecars = syn_sidecars()
+        del sidecars["cfinding"]
+        s = sidecars["hdefect"]
+        self.promote(s, "hdefect", "Critical")
+        s["locations"].append(_loc(SYN["confirmed#0"], "confirmed", "reaffirmed"))
+        self.assertEqual(self.violations(sidecars, grouping), [])
+
+    def test_every_rule13_violation_reported_at_once(self):
+        sidecars = syn_sidecars()
+        sidecars["hdefect"]["severity_change_rationale"] = ""
+        self.loc_of(sidecars["hdefect"], "hardening#0")["affected_principal"] = ""
+        self.loc_of(sidecars["hrest"], "hardening#3")["observation_reason"] = None
+        self.loc_of(sidecars["hrest"], "hardening#4").update(hardening_reclass="defect", affected_principal="x")
+        self.loc_of(sidecars["cfinding"], "confirmed#0")["hardening_reclass"] = "defect"
+        v = self.violations(sidecars)
+        for rule, where in (("13a", "cfinding/confirmed#0"), ("13d", "hrest/hardening#4"), ("13e", "hdefect/hardening#0"),
+                            ("13f", "hdefect"), ("13g", "hrest/hardening#3")):
+            self.assertRule(v, rule, where)
+
+    def test_location_for_an_unknown_record_gets_no_rule_13(self):
+        sidecars = syn_sidecars()
+        ghost = _loc(SYN["hardening#2"], "confirmed", "reaffirmed", hardening_reclass="bogus")
+        sidecars["hdefect"]["locations"].append(ghost)  # hardening#2 belongs to hplain
+        v = self.violations(sidecars)
+        self.assertRule(v, 3, "hdefect", "hardening#2")
+        self.assertFalse([x for x in v if "rule 13" in x], msg=v)
+
+    def test_rule8_single_hardening_defect_is_a_valid_work_unit(self):
+        sidecars = syn_sidecars()
+        s = sidecars["hplain"]
+        self.promote(s, "hplain", "Low")
+        s["locations"] = [_defect("hardening#2")]
+        self.assertEqual(self.violations(sidecars), [])
+
+    def test_rule8_observations_do_not_justify_a_work_unit(self):
+        sidecars = syn_sidecars()
+        for rid in ("hardening#0", "hardening#1"):
+            self.loc_of(sidecars["hdefect"], rid).update(
+                hardening_reclass="observation", observation_reason="artifact_not_deployed", affected_principal=None
+            )
+        v = self.violations(sidecars)
+        self.assertRule(v, 8, "hdefect", "confirmed or changed")
+        self.assertFalse([x for x in v if "rule 13f" in x or "rule 13h" in x], msg=v)
+
+    def test_rule12_hardening_defect_in_a_triage_unit(self):
+        sidecars = syn_sidecars()
+        sidecars["hdefect"].update(disposition="triage", severity_after=None, unit_file="triage-hdefect-synthetic.md")
+        v = self.violations(sidecars)
+        self.assertRule(v, 12, "hdefect/hardening#0", "status confirmed", "Phase 4.5", "hardening record reclassified as defect")
+        self.assertRule(v, 12, "hdefect/hardening#1")
+
+    def test_rule12_observation_and_unreal_defect_may_stay_in_triage(self):
+        # hrest: an observation and a defect left manual_review.
+        self.assertFalse([x for x in self.violations(syn_sidecars()) if "rule 12" in x])
+
+    # --- INDEX ------------------------------------------------------------
+
+    def index(self, sidecars=None) -> str:
+        return bi.emit_index(SYN_RECORDS, SYN_GROUPING, syn_sidecars() if sidecars is None else sidecars, header={})
+
+    def test_index_header_counters(self):
+        self.assertIn("- hardening: needs decision 5, defect 3 (real 2), observation 1, spot-check 4", self.index())
+
+    def test_index_traceability_marks_the_decision(self):
+        rows = _trace_rows(self.index())
+        status = TRACE_COLUMNS.index("status")
+        self.assertEqual(rows["hardening#0"][status], "confirmed · defect")
+        self.assertEqual(rows["hardening#3"][status], "confirmed · observation")
+        self.assertEqual(rows["hardening#5"][status], "manual_review · defect")
+        self.assertEqual(rows["hardening#2"][status], "confirmed")
+        self.assertEqual(rows["hardening#4"][status], "false_positive")
+
+    def test_index_unit_detail_shows_principal_and_reason(self):
+        text = self.index()
+        self.assertIn("**confirmed** (hardening → defect; affected: another tenant (synthetic)):", _section(text, "Work units"))
+        self.assertIn("**confirmed** (hardening → observation: no_principal_beyond_attacker): only the caller's", _section(text, "Triage"))
+        self.assertNotIn("(hardening →", next(l for l in text.splitlines() if l.startswith("- `hardening#2`")))
+
+    def test_index_spot_check_section(self):
+        spot = _section(self.index(), "Precondition hardening to spot-check")
+        rows = {l.split("`")[1]: l for l in spot.splitlines() if l.startswith("- `")}
+        self.assertEqual(set(rows), {"hardening#1", "hardening#3", "hardening#4", "hardening#5"})
+        self.assertIn("precondition dropped", rows["hardening#1"])
+        self.assertIn("other:synthetic_precondition → —", rows["hardening#1"])
+        self.assertIn("decision observation (no_principal_beyond_attacker)", rows["hardening#3"])
+        self.assertIn("status **false_positive**, decision none", rows["hardening#4"])
+        self.assertIn("status **manual_review**, decision defect (affected: another tenant (synthetic))", rows["hardening#5"])
+        self.assertIn("`triage-hrest-synthetic.md`", rows["hardening#5"])
+
+    # --- duplicate work-unit locations -----------------------------------
+
+    def _at(self, sidecars, unit_id, rid, sink_file, sink_line, **extra):
+        self.loc_of(sidecars[unit_id], rid).update(sink_file=sink_file, sink_line=sink_line, **extra)
+
+    def test_duplicate_real_locations_across_work_units(self):
+        sidecars = syn_sidecars()
+        self._at(sidecars, "hdefect", "hardening#0", "src/Example/F7.php", 17)  # confirmed#0's place
+        self.assertEqual(bi.duplicate_work_unit_locations(SYN_RECORDS, sidecars, SYN_GROUPING),
+                         [("src/Example/F7.php", 17, ["cfinding", "hdefect"])])
+        dup = _section(self.index(sidecars), "Possible duplicate work units")
+        self.assertIn("- `src/Example/F7.php:17` — `high-cfinding-synthetic.md`, `med-hdefect-synthetic.md`", dup)
+
+    def test_duplicate_check_ignores_unreal_file_level_triage_and_same_unit(self):
+        cases = {
+            "manual_review place": lambda s: self._at(s, "hdefect", "hardening#0", "src/Example/F7.php", 17,
+                                                      status="manual_review", verdict_candidate=None),
+            "sink_line 0": lambda s: (self._at(s, "hdefect", "hardening#0", "src/Example/F7.php", 0),
+                                      self._at(s, "cfinding", "confirmed#0", "src/Example/F7.php", 0)),
+            "triage unit": lambda s: self._at(s, "nlead", "needs_validation#0", "src/Example/F7.php", 17,
+                                              status="confirmed", verdict_candidate="reaffirmed"),
+            "one unit, two records": lambda s: self._at(s, "hdefect", "hardening#1", "src/Example/F1.php", 11),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(name):
+                sidecars = syn_sidecars()
+                mutate(sidecars)
+                self.assertEqual(bi.duplicate_work_unit_locations(SYN_RECORDS, sidecars, SYN_GROUPING), [])
 
 
 if __name__ == "__main__":
