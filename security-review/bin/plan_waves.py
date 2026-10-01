@@ -483,6 +483,9 @@ class ParsedContext:
     # For top-level sections (anchor → fenced yaml dict). recon_bags is
     # stored under its anchor; nested dot-notation paths are resolved on demand.
     sections: dict[str, dict[str, Any]]
+    # When known, a file-less handler's conventional path is routed only if it
+    # exists here; None keeps it unchecked.
+    project_root: Optional[Path] = None
     # A 1-tuple once looked up, so a failed load is cached (and warned) once.
     _bag_schema: Optional[tuple[Optional[dict]]] = field(
         default=None, init=False, repr=False, compare=False,
@@ -506,7 +509,7 @@ class ParsedContext:
         if not isinstance(name, str) or not _RECIPE_NAME_RE.match(name):
             return None
         try:
-            schema, err = vc._load_recipe_schema(name)
+            schema, err = vc.load_recipe_schema(name)
         except Exception as exc:  # a broken recipe must not abort planning
             schema, err = None, f"{type(exc).__name__}: {exc}"
         if schema is None and err and name in available_recipes():
@@ -643,7 +646,7 @@ class ParsedContext:
         return [s for s in sf if isinstance(s, str) and s]
 
 
-def parse_context(path: Path) -> ParsedContext:
+def parse_context(path: Path, project_root: Optional[Path] = None) -> ParsedContext:
     text = path.read_text(encoding="utf-8")
 
     m = vc.FRONTMATTER_RE.match(text)
@@ -675,7 +678,7 @@ def parse_context(path: Path) -> ParsedContext:
         if isinstance(payload, dict):
             sections[sid] = payload
 
-    return ParsedContext(frontmatter=fm, sections=sections)
+    return ParsedContext(frontmatter=fm, sections=sections, project_root=project_root)
 
 
 # ---------------------------------------------------------------------------
@@ -713,25 +716,26 @@ def _item_file(
     item: dict[str, Any],
     stack: str = "unknown",
     user_exclude: tuple[str, ...] = (),
+    project_root: Optional[Path] = None,
 ) -> Optional[str]:
     r"""Project-relative file of a section item, or None.
 
     `file` / `path` / `template` win. Otherwise only an `App\` handler class
-    gets a path, by the same rule sanity uses to decide the item is routed
-    (`vc.legacy_app_fqn_path`), and that path is dropped when the user
-    excluded it — the extractor never emits an explicit `file` there, so the
-    fallback must not reintroduce it. A vendor or other-namespace FQN and a
-    service id have no derivable path: only recon can give them a file.
+    gets a path, by the rule sanity uses to decide the item is routed
+    (`vc.app_fallback_path`): dropped when the user excluded it — the extractor
+    never emits an explicit `file` there, so the fallback must not reintroduce
+    it — or when a known project root has no such file. A vendor or
+    other-namespace FQN and a service id have no derivable path: only recon can
+    give them a file.
     """
-    for key in vc._ITEM_FILE_KEYS:
+    for key in vc.ITEM_FILE_KEYS:
         v = item.get(key)
         if isinstance(v, str) and v.strip():
             return v
-    handler = next((h for h in (vc._handler_class(item.get(k)) for k in vc._HANDLER_KEYS) if h), "")
-    legacy = vc.legacy_app_fqn_path(handler, stack) if handler else None
-    if legacy is None or vc._user_excluded(legacy, user_exclude):
+    handler = next((h for h in (vc.handler_class(item.get(k)) for k in vc.HANDLER_KEYS) if h), "")
+    if not handler:
         return None
-    return legacy
+    return vc.app_fallback_path(handler, stack, user_exclude, project_root)
 
 
 def _vendor_entry_allowed(item: dict[str, Any]) -> bool:
@@ -781,7 +785,7 @@ def collect_files(
         for item in ctx.section_items(path):
             if not _kind_filter_passes(path, item, relevant_kinds):
                 continue
-            file_path = _item_file(item, stack=stack, user_exclude=user_exclude)
+            file_path = _item_file(item, stack=stack, user_exclude=user_exclude, project_root=ctx.project_root)
             if not file_path:
                 continue
             if (not include_vendor and _is_vendor_path(file_path)
@@ -869,7 +873,7 @@ def collect_entry_points(
                 or item.get("handler")
                 or item.get("controller")
                 or item.get("class")
-                or _item_file(item, stack=stack, user_exclude=user_exclude)
+                or _item_file(item, stack=stack, user_exclude=user_exclude, project_root=ctx.project_root)
             )
             if isinstance(label, str) and label:
                 out.add(label)
@@ -1209,6 +1213,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--include-tests", action="store_true",
                         help="Keep tests/** and test/** directories")
     parser.add_argument(
+        "--project-root", type=Path, default=None,
+        help="Project root. A file-less entry handler's conventional path is "
+        "routed only when it exists there. Default: the CONTEXT.md directory's "
+        "parent when it holds composer.json or package.json; otherwise the path "
+        "is routed unchecked.",
+    )
+    parser.add_argument(
         "--save-plan", type=Path, default=None,
         help="Persist generated plan as JSON at this path (atomic write via "
         "temp+rename). Stdout still prints the plan. Renderer reads the saved "
@@ -1228,8 +1239,12 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     plugin_root = args.plugin_root or _default_plugin_root()
 
+    if args.project_root is not None and not args.project_root.is_dir():
+        print(f"Error: --project-root is not a directory: {args.project_root}", file=sys.stderr)
+        return 2
     try:
-        ctx = parse_context(args.context)
+        project_root = args.project_root or vc.infer_project_root(args.context.resolve().parent)
+        ctx = parse_context(args.context, project_root=project_root.resolve() if project_root else None)
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

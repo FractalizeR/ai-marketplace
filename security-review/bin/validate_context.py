@@ -652,7 +652,7 @@ def _validate_recon_bags(
     if not isinstance(recipe_used, str) or recipe_used in (None, "", "none"):
         res.warnings.append("recon_bags present but no recipe_used in frontmatter; skipping bag validation")
         return
-    schema, schema_err = _load_recipe_schema(recipe_used, recipe_loader)
+    schema, schema_err = load_recipe_schema(recipe_used, recipe_loader)
     if schema is None:
         detail = f": {schema_err}" if schema_err else ""
         res.warnings.append(f"could not load RECON_BAGS_SCHEMA for recipe '{recipe_used}'{detail}")
@@ -764,7 +764,7 @@ def _validate_recon_bags(
                                 )
 
 
-def _load_recipe_schema(recipe_used: str, recipe_loader=None):
+def load_recipe_schema(recipe_used: str, recipe_loader=None):
     """Return (RECON_BAGS_SCHEMA dict | None, error_message | None)."""
     try:
         if recipe_loader is not None:
@@ -874,7 +874,7 @@ def _has_hidden_dir_segment(rel_path: str) -> bool:
     return any(p.startswith(".") for p in parts[:-1])
 
 
-def _user_excluded(rel: str, patterns: tuple[str, ...]) -> bool:
+def user_excluded(rel: str, patterns: tuple[str, ...]) -> bool:
     """Match `rel` against the user's `--exclude` entries: a path prefix, or a
     glob when the entry has `*`/`?`/`[` (`*` also spans `/`)."""
     import fnmatch
@@ -910,7 +910,7 @@ def _glob_files(
                 resolved = p.resolve().relative_to(project_root.resolve()).as_posix()
             except (ValueError, OSError):
                 continue
-            if _user_excluded(walked, user_exclude) or _user_excluded(resolved, user_exclude):
+            if user_excluded(walked, user_exclude) or user_excluded(resolved, user_exclude):
                 continue
             found.add(resolved)
     return found
@@ -1055,7 +1055,7 @@ class _GapFiles:
             if not (self.root / rel).is_file():
                 continue
             if (_path_excluded(rel, self.exclude) or _has_hidden_dir_segment(rel)
-                    or _user_excluded(rel, self.user_exclude)):
+                    or user_excluded(rel, self.user_exclude)):
                 continue
             out.add(rel)
         return out
@@ -1071,11 +1071,11 @@ _APP_NAMESPACE_ROOTS: dict[str, str] = {
 }
 
 ENTRY_SECTION_PATHS: tuple[str, ...] = ("attack_surface", "recon_bags.stack.symfony.authenticators")
-_HANDLER_KEYS: tuple[str, ...] = ("controller", "class", "handler", "subscriber")
-_ITEM_FILE_KEYS: tuple[str, ...] = ("file", "path", "template")
+HANDLER_KEYS: tuple[str, ...] = ("controller", "class", "handler", "subscriber")
+ITEM_FILE_KEYS: tuple[str, ...] = ("file", "path", "template")
 
 
-def _handler_class(raw: object) -> str:
+def handler_class(raw: object) -> str:
     """`\\Fqn::method`, `[Fqn, method]` or `Fqn` → `Fqn`; anything else → ""."""
     if isinstance(raw, list):
         raw = raw[0] if raw else ""
@@ -1091,14 +1091,14 @@ def legacy_app_fqn_path(fqn: str, stack: str) -> Optional[str]:
     convention could derive, and a stack without an `App\\` root gets none.
     """
     root = _APP_NAMESPACE_ROOTS.get(stack)
-    parts = _handler_class(fqn).split("\\")
+    parts = handler_class(fqn).split("\\")
     if root is None or len(parts) < 2 or parts[0] != "App" or not all(parts):
         return None
     return root + "/" + "/".join(parts[1:]) + ".php"
 
 
 def _item_has_file(item: dict) -> bool:
-    return any(isinstance(item.get(k), str) and item.get(k).strip() for k in _ITEM_FILE_KEYS)
+    return any(isinstance(item.get(k), str) and item.get(k).strip() for k in ITEM_FILE_KEYS)
 
 
 def _preview(values: list[str], limit: int) -> str:
@@ -1106,12 +1106,39 @@ def _preview(values: list[str], limit: int) -> str:
     return ", ".join(values[:limit]) + extra
 
 
+def _inside_root(rel: str) -> bool:
+    return not rel.startswith("/") and ".." not in rel.split("/")
+
+
 def _declared_file_on_disk(root: Path, rel: str) -> bool:
     """Existence only — vendor, hidden and excluded files count as present (a
-    recon-resolved `vendor/<pkg>/…` file must not read as missing)."""
-    if rel.startswith("/") or ".." in rel.split("/"):
-        return False
-    return (root / rel).is_file()
+    recon-resolved `vendor/<pkg>/…` file must not read as missing). A directory
+    counts too: some items name one (Laravel `inertia_pages`)."""
+    return _inside_root(rel) and ((root / rel).is_file() or (root / rel).is_dir())
+
+
+def app_fallback_path(
+    handler: str, stack: str, user_exclude: tuple[str, ...], project_root: Optional[Path],
+) -> Optional[str]:
+    """The path the planner routes for a file-less entry handler: the
+    `legacy_app_fqn_path` convention, unless the user excluded it or, with a
+    known project root, it is not a file there. Without a root the path is
+    kept unchecked."""
+    legacy = legacy_app_fqn_path(handler, stack)
+    if legacy is None or user_excluded(legacy, user_exclude):
+        return None
+    if project_root is not None and not (_inside_root(legacy) and (project_root / legacy).is_file()):
+        return None
+    return legacy
+
+
+def infer_project_root(review_root: Path) -> Optional[Path]:
+    """`review_root`'s parent when it looks like a project (composer.json or
+    package.json), else None."""
+    candidate = review_root.parent
+    if (candidate / "composer.json").is_file() or (candidate / "package.json").is_file():
+        return candidate
+    return None
 
 
 def _gap(kind: str, path: str, label: str, payload: dict, reason: str, files: set[str], **extra) -> dict:
@@ -1161,11 +1188,27 @@ def _check_entry_files(
     res: ValidationResult,
 ) -> None:
     """Entry items (routes, authenticators) the planner cannot route because
-    they carry no file. A file-less `App\\` class whose conventional path exists
-    is routed by the planner and is not a miss; an unresolved class is a WARNING
+    they carry no file. A file-less class the planner routes by
+    `app_fallback_path` is not a miss, nor is one whose file lies under the
+    user's `--exclude` (the conventional path, or where Composer autoload puts
+    it — recon drops such a file without a trace). Any other class is a WARNING
     plus an `unresolved_entry` gap, a service id only a WARNING."""
     unresolved: dict[str, tuple[dict, list[str]]] = {}
     service_ids: list[str] = []
+    autoload: list = []
+
+    def excluded(handler: str) -> bool:
+        if not user_exclude:
+            return False
+        legacy = legacy_app_fqn_path(handler, stack)
+        if legacy is not None and user_excluded(legacy, user_exclude):
+            return True
+        if not autoload:
+            from recon.composer_autoload import ComposerAutoload
+            autoload.append(ComposerAutoload.load(root))
+        loc = autoload[0].locate(handler)
+        return loc is not None and user_excluded(loc.file, user_exclude)
+
     for path, payload in payloads:
         if path not in ENTRY_SECTION_PATHS or payload.get("status") not in ("ok", "partial"):
             continue
@@ -1173,15 +1216,13 @@ def _check_entry_files(
         for it in items if isinstance(items, list) else []:
             if not isinstance(it, dict) or _item_has_file(it):
                 continue
-            handler = next((h for h in (_handler_class(it.get(k)) for k in _HANDLER_KEYS) if h), "")
+            handler = next((h for h in (handler_class(it.get(k)) for k in HANDLER_KEYS) if h), "")
             if not handler:
                 continue
             if "\\" not in handler:
                 service_ids.append(handler)
                 continue
-            legacy = legacy_app_fqn_path(handler, stack)
-            if (legacy is not None and _declared_file_on_disk(root, legacy)
-                    and not _user_excluded(legacy, user_exclude)):
+            if app_fallback_path(handler, stack, user_exclude, root) or excluded(handler):
                 continue
             unresolved.setdefault(path, (payload, []))[1].append(handler)
     if unresolved:
@@ -1200,7 +1241,7 @@ def _check_entry_files(
             ))
     if service_ids:
         res.warnings.append(
-            f"sanity[entry_files]: {len(service_ids)} route(s) handled by service ids, no file resolved: "
+            f"sanity[entry_files]: {len(service_ids)} entry item(s) handled by service ids, no file resolved: "
             f"{_preview(sorted(set(service_ids)), 5)}"
         )
 
@@ -1244,10 +1285,8 @@ def sanity_check(
     if recipe is not None:
         if project_root is None:
             # Best guess: parent of review_root if it looks like a project; else give up.
-            candidate = review_root.parent
-            if (candidate / "composer.json").is_file() or (candidate / "package.json").is_file():
-                project_root = candidate
-            else:
+            project_root = infer_project_root(review_root)
+            if project_root is None:
                 res.warnings.append(
                     "project_root not specified and could not be inferred — sanity coverage skipped"
                 )
@@ -1327,7 +1366,7 @@ def sanity_check(
             if status in ("ok", "partial"):
                 probe_checked.update((probe.section_path, f) for f in declared)
                 # A declared file must exist on disk however complete the section is.
-                hallucinated = sorted(f for f in declared if not (files.root / f).is_file())
+                hallucinated = sorted(f for f in declared if not _declared_file_on_disk(files.root, f))
                 if hallucinated:
                     preview = ", ".join(hallucinated[:5])
                     extra = f" (+{len(hallucinated)-5} more)" if len(hallucinated) > 5 else ""

@@ -101,7 +101,7 @@ def _sanity_and_plan(review_root: Path, project_root: Path) -> tuple:
     if proc.returncode != 0:
         raise RuntimeError(f"sanity failed: {proc.stdout}{proc.stderr}")
     gaps = plan_waves.read_recon_gaps(review_root / "recon_gaps.json")
-    ctx = plan_waves.parse_context(review_root / "CONTEXT.md")
+    ctx = plan_waves.parse_context(review_root / "CONTEXT.md", project_root=project_root)
     plan = plan_waves.build_plan(ctx, exploratory=True, recon_gaps=gaps)
     return proc.stdout + proc.stderr, gaps, ctx, plan
 
@@ -192,7 +192,7 @@ class SymfonyWithConsole(_SymfonyScenario, unittest.TestCase):
 
     def test_sanity_is_clean(self):
         self.assertEqual(self.gaps, [])
-        self.assertIn("sanity[entry_files]: 3 route(s) handled by service ids", self.sanity_out)
+        self.assertIn("sanity[entry_files]: 3 entry item(s) handled by service ids", self.sanity_out)
         self.assertNotIn("WGAP", {s["wave_id"] for s in self.plan})
 
     def test_vendor_entries_in_w1(self):

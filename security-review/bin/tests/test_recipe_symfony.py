@@ -1911,7 +1911,7 @@ class VendorEntryFixtureRecon(unittest.TestCase):
         res = self._sanity("console")
         self.assertEqual(res.gaps, [])
         self.assertIn(
-            "sanity[entry_files]: 3 route(s) handled by service ids, no file resolved: "
+            "sanity[entry_files]: 3 entry item(s) handled by service ids, no file resolved: "
             "acme.partner_authenticator, error_controller, web_profiler.controller.profiler",
             res.warnings,
         )

@@ -380,6 +380,7 @@ Call:
 ```bash
 python3 ${CLAUDE_PLUGIN_ROOT}/bin/plan_waves.py "<REVIEW_ROOT>/CONTEXT.md" \
   --plugin-root="${CLAUDE_PLUGIN_ROOT}" \
+  --project-root="<PROJECT_ROOT>" \
   --save-plan="<REVIEW_ROOT>/waves_plan.json" \
   --save-run-info="<REVIEW_ROOT>/run_info.json" \
   --recon-gaps="<REVIEW_ROOT>/recon_gaps.json" \
@@ -388,6 +389,8 @@ python3 ${CLAUDE_PLUGIN_ROOT}/bin/plan_waves.py "<REVIEW_ROOT>/CONTEXT.md" \
   [--exploratory]         # if EXPLORATORY \
   [--scope-glob=<SCOPE_GLOB>]   # if set
 ```
+
+`--project-root` lets the planner drop a class-name fallback path that does not exist in the project; always pass it, as in step 4.
 
 `--save-plan` saves the plan to JSON for the subsequent coverage block in REPORT.md (step 11).
 

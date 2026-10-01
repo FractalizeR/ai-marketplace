@@ -1587,6 +1587,23 @@ class DeclaredFilesSanity(_GapFixture, unittest.TestCase):
         self.assertEqual(self.files_warnings(res), [])
         self.assertEqual(res.gaps, [])
 
+    def test_declared_directory_is_on_disk(self):
+        self.php("resources/js/Pages/Home.vue", "src/Keep.php")
+        self.context({"frontend_assets": (
+            "status: ok\nitems:\n  - kind: inertia_pages\n    file: resources/js/Pages\n"
+            "  - kind: inertia_pages\n    file: resources/js/Gone")})
+        self.assertEqual(self.files_warnings(self.sanity()), [
+            "sanity[files]: 1 declared file(s) not on disk: resources/js/Gone (frontend_assets)",
+        ])
+
+    def test_probe_declared_directory_is_on_disk(self):
+        self.php("resources/js/Pages/Home.vue")
+        self.context({"frontend_assets": (
+            "status: ok\nitems:\n  - kind: inertia_pages\n    file: resources/js/Pages")})
+        res = self.sanity([self.probe("frontend_assets", "resources/js/Pages", "Inertia pages",
+                                      coverage=False)])
+        self.assertFalse([w for w in res.warnings if "not on disk" in w], res.warnings)
+
     def test_escaping_and_absolute_paths_are_not_on_disk(self):
         self.php("src/Keep.php")
         (self.project.parent / "outside.php").write_text("<?php\n")
@@ -1646,13 +1663,33 @@ class EntryFilesSanity(_GapFixture, unittest.TestCase):
         res = self.sanity()
         self.assertEqual((self.entry_warnings(res), res.gaps), ([], []))
 
-    def test_app_class_in_a_user_excluded_directory_or_without_a_file_is_unresolved(self):
+    def test_app_class_without_a_file_is_unresolved_and_a_user_excluded_one_is_not(self):
         self.php("src/Controller/Legacy/OldController.php")
         self.context({"attack_surface": self.routes(
             "App\\Controller\\Legacy\\OldController::run", "App\\Controller\\GoneController")},
             extra_fm="\nexclude_paths_user:\n  - src/Controller/Legacy")
-        (gap,) = self.by_kind(self.sanity(), "unresolved_entry")
-        self.assertTrue(gap["reason"].startswith("2 entry item(s)"), gap["reason"])
+        res = self.sanity()
+        (gap,) = self.by_kind(res, "unresolved_entry")
+        self.assertTrue(gap["reason"].startswith("1 entry item(s)"), gap["reason"])
+        self.assertNotIn("Legacy", gap["reason"] + " ".join(res.warnings))
+
+    def test_class_autoloaded_from_a_user_excluded_path_is_not_unresolved(self):
+        self.php("vendor/acme/legacy/src/LegacyController.php", "src/Keep.php")
+        (self.project / "composer.json").write_text(json.dumps(
+            {"autoload": {"psr-4": {"App\\": "src/"}}}), encoding="utf-8")
+        (self.project / "vendor/composer").mkdir(parents=True)
+        (self.project / "vendor/composer/installed.json").write_text(json.dumps({"packages": [{
+            "name": "acme/legacy", "install-path": "../acme/legacy",
+            "autoload": {"psr-4": {"Acme\\Legacy\\": "src/"}}}]}), encoding="utf-8")
+        handlers = ("Acme\\Legacy\\LegacyController::run", "Acme\\Other\\GoneController::run")
+        for exclude, expected in (("vendor/acme/legacy", ["Acme\\Other\\GoneController"]),
+                                  ("", ["Acme\\Legacy\\LegacyController", "Acme\\Other\\GoneController"])):
+            with self.subTest(exclude=exclude):
+                fm = f"\nexclude_paths_user:\n  - {exclude}" if exclude else ""
+                self.context({"attack_surface": self.routes(*handlers)}, extra_fm=fm)
+                (gap,) = self.by_kind(self.sanity(), "unresolved_entry")
+                self.assertEqual(gap["reason"], f"{len(expected)} entry item(s) whose class was not "
+                                                f"resolved to a source file: {', '.join(expected)}")
 
     def test_service_id_is_a_warning_only(self):
         self.php("src/Keep.php")
@@ -1661,7 +1698,7 @@ class EntryFilesSanity(_GapFixture, unittest.TestCase):
             "error_controller")})
         res = self.sanity()
         self.assertEqual(self.entry_warnings(res), [
-            "sanity[entry_files]: 3 route(s) handled by service ids, no file resolved: "
+            "sanity[entry_files]: 3 entry item(s) handled by service ids, no file resolved: "
             "error_controller, web_profiler.controller.profiler",
         ])
         self.assertEqual(res.gaps, [])
@@ -1703,7 +1740,7 @@ class EntryFilesSanity(_GapFixture, unittest.TestCase):
         self.assertEqual(gap["section_path"], "recon_bags.stack.symfony.authenticators")
         self.assertIn("1 entry item(s)", gap["reason"])
         self.assertIn("Acme\\Auth\\TokenAuthenticator", gap["reason"])
-        self.assertIn("sanity[entry_files]: 1 route(s) handled by service ids, no file resolved: "
+        self.assertIn("sanity[entry_files]: 1 entry item(s) handled by service ids, no file resolved: "
                       "app.custom_authenticator", res.warnings)
 
     def test_one_gap_per_section_one_warning_overall(self):

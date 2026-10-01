@@ -2436,21 +2436,21 @@ class AppFallbackExcludeTests(unittest.TestCase):
 
 
 class SanityPlannerParityTests(unittest.TestCase):
-    """Sanity reports no miss for an entry item only when the planner routes
-    its file, and the planner drops an item's file only when sanity reports
-    it — otherwise a file-less entry point would vanish silently."""
+    """For every file-less entry item sanity and the planner agree: the planner
+    routes it exactly when sanity does not report it, unless the user excluded
+    its file — then neither routes nor reports it."""
 
     def test_entry_items_agree(self):
         handlers = {
-            "app_routed": "App\\Controller\\HomeController::index",
-            "app_excluded": "App\\Controller\\Legacy\\OldController::index",
-            "app_not_on_disk": "App\\Controller\\GoneController::index",
-            "vendor_fqn": "Acme\\Bundle\\Controller\\PageController::show",
-            "service_id": "acme.controller.preview",
+            "app_routed": ("App\\Controller\\HomeController::index", "routed"),
+            "app_excluded": ("App\\Controller\\Legacy\\OldController::index", "excluded"),
+            "app_not_on_disk": ("App\\Controller\\GoneController::index", "reported"),
+            "vendor_fqn": ("Acme\\Bundle\\Controller\\PageController::show", "reported"),
+            "service_id": ("acme.controller.preview", "reported"),
         }
         items = "".join(
             f"  - kind: http_route\n    identifier: {name}\n    handler: {h}\n    file: \"\"\n"
-            for name, h in handlers.items()
+            for name, (h, _) in handlers.items()
         )
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2461,24 +2461,23 @@ class SanityPlannerParityTests(unittest.TestCase):
                                       exclude_paths_user=("src/Controller/Legacy",))
             try:
                 text = ctx_path.read_text(encoding="utf-8")
-                ctx = pw.parse_context(ctx_path)
+                ctx = pw.parse_context(ctx_path, project_root=root)
             finally:
                 ctx_path.unlink()
             res = pw.vc.ValidationResult()
             pw.vc._check_entry_files(root, pw.vc._section_payloads(text), ctx.stack, ctx.user_exclude, res)
+            routed = {f for s in pw.build_plan(ctx, plugin_root=PLUGIN_ROOT) for f in s["target_files"]}
         reported_text = " ".join(res.warnings) + " ".join(g["reason"] for g in res.gaps)
-        routed = {f for s in pw.build_plan(ctx, plugin_root=PLUGIN_ROOT) for f in s["target_files"]}
-        for name, handler in handlers.items():
+        for name, (handler, expected) in handlers.items():
             with self.subTest(item=name):
                 cls = handler.split("::", 1)[0]
-                reported = cls in reported_text
                 legacy = pw.vc.legacy_app_fqn_path(cls, "symfony")
-                is_routed = legacy is not None and legacy in routed
-                self.assertTrue(reported or is_routed, f"{name}: neither routed nor reported")
-                if not reported:
-                    self.assertTrue(is_routed, f"{name}: sanity says routed, planner dropped it")
-        self.assertIn("src/Controller/HomeController.php", routed)
-        self.assertNotIn("src/Controller/Legacy/OldController.php", routed)
+                state = {
+                    (True, False): "reported",
+                    (False, True): "routed",
+                    (False, False): "excluded",
+                }.get((cls in reported_text, legacy is not None and legacy in routed), "both")
+                self.assertEqual(state, expected)
 
     def test_entry_sections_are_routed_by_a_focused_wave(self):
         for path in pw.vc.ENTRY_SECTION_PATHS:
@@ -2490,6 +2489,72 @@ class SanityPlannerParityTests(unittest.TestCase):
                         any(path in pw.resolved_section_paths(w, stack) for w in pw.WAVES),
                         f"{path} is an entry section sanity trusts the planner to route",
                     )
+
+
+class FallbackPathExistenceTests(unittest.TestCase):
+    """A file-less `App\\` handler's conventional path is routed only when it
+    exists under a known project root; without a root it stays unchecked."""
+
+    _SURFACE = (
+        "status: ok\nitems:\n"
+        "  - kind: http_route\n    identifier: home\n"
+        "    handler: App\\Controller\\HomeController::index\n    file: \"\"\n"
+        "  - kind: http_route\n    identifier: ghost\n"
+        "    handler: App\\Ghost\\GhostController::index\n    file: \"\""
+    )
+    _HOME = "src/Controller/HomeController.php"
+    _GHOST = "src/Ghost/GhostController.php"
+
+    def _project(self, td: str) -> Path:
+        root = Path(td) / "project"
+        (root / self._HOME).parent.mkdir(parents=True)
+        (root / self._HOME).write_text("<?php\n", encoding="utf-8")
+        (root / "composer.json").write_text("{}", encoding="utf-8")
+        return root
+
+    def _routed(self, ctx_path: Path, project_root: Optional[Path]) -> set[str]:
+        ctx = pw.parse_context(ctx_path, project_root=project_root)
+        return {f for s in pw.build_plan(ctx, plugin_root=PLUGIN_ROOT) for f in s["target_files"]}
+
+    def _cli_routed(self, argv: list[str]) -> tuple[int, set[str]]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = pw.main([*argv, "--plugin-root", str(PLUGIN_ROOT)])
+        if rc != 0:
+            return rc, set()
+        return rc, {f for s in json.loads(out.getvalue()) for f in s["target_files"]}
+
+    def test_absent_path_is_dropped_only_with_a_project_root(self):
+        ctx_path = _build_context(attack_surface=self._SURFACE)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._project(td)
+                with_root = self._routed(ctx_path, root)
+                self.assertIn(self._HOME, with_root)
+                self.assertNotIn(self._GHOST, with_root)
+            self.assertLessEqual({self._HOME, self._GHOST}, self._routed(ctx_path, None))
+        finally:
+            ctx_path.unlink()
+
+    def test_cli_project_root_flag_and_inference(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = self._project(td)
+            outside = _build_context(attack_surface=self._SURFACE)
+            try:
+                rc, routed = self._cli_routed([str(outside), "--project-root", str(root)])
+                self.assertEqual((rc, self._GHOST in routed, self._HOME in routed), (0, False, True))
+                rc, routed = self._cli_routed([str(outside)])
+                self.assertEqual((rc, self._GHOST in routed), (0, True))
+                rc, _ = self._cli_routed([str(outside), "--project-root", str(root / "missing")])
+                self.assertEqual(rc, 2)
+                review = root / "security-review-x"
+                review.mkdir()
+                inside = review / "CONTEXT.md"
+                inside.write_text(outside.read_text(encoding="utf-8"), encoding="utf-8")
+                rc, routed = self._cli_routed([str(inside)])
+                self.assertEqual((rc, self._GHOST in routed, self._HOME in routed), (0, False, True))
+            finally:
+                outside.unlink()
 
 
 class VendorPackageRoutingTests(unittest.TestCase):
