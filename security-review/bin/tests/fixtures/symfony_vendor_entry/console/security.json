@@ -1,0 +1,97 @@
+{
+  "security": {
+    "providers": {
+      "users_in_memory": {
+        "memory": {
+          "users": []
+        }
+      }
+    },
+    "firewalls": {
+      "dev": {
+        "pattern": "^/(_(profiler|wdt)|css|images|js)/",
+        "security": false,
+        "methods": [],
+        "user_checker": "security.user_checker",
+        "stateless": false,
+        "lazy": false,
+        "required_badges": [],
+        "custom_authenticators": []
+      },
+      "api": {
+        "pattern": "^/api",
+        "stateless": true,
+        "security": true,
+        "methods": [],
+        "user_checker": "security.user_checker",
+        "lazy": false,
+        "required_badges": [],
+        "custom_authenticators": [
+          "App\\Security\\ApiTokenAuthenticator",
+          "Acme\\SecurityBundle\\Security\\ApiKeyAuthenticator"
+        ]
+      },
+      "partner": {
+        "pattern": "^/partner",
+        "stateless": true,
+        "security": true,
+        "methods": [],
+        "user_checker": "security.user_checker",
+        "lazy": false,
+        "required_badges": [],
+        "custom_authenticators": [
+          "acme.partner_authenticator"
+        ],
+        "access_token": {
+          "token_handler": {
+            "id": "App\\Security\\SignedTokenHandler"
+          },
+          "token_extractors": [
+            "security.access_token_extractor.header"
+          ]
+        }
+      },
+      "main": {
+        "lazy": true,
+        "security": true,
+        "methods": [],
+        "stateless": false,
+        "user_checker": "security.user_checker",
+        "required_badges": [],
+        "custom_authenticators": [],
+        "access_token": {
+          "token_handler": {
+            "oidc": {
+              "claim": "email",
+              "audience": "acme-synthetic"
+            }
+          },
+          "token_extractors": [
+            "security.access_token_extractor.header"
+          ]
+        }
+      }
+    },
+    "access_control": [
+      {
+        "path": "^/api",
+        "roles": [
+          "ROLE_API"
+        ],
+        "request_matcher": null,
+        "requires_channel": null,
+        "host": null,
+        "port": null,
+        "ips": [],
+        "attributes": [],
+        "route": null,
+        "methods": [],
+        "allow_if": null
+      }
+    ],
+    "access_denied_url": null,
+    "session_fixation_strategy": "migrate",
+    "erase_credentials": true,
+    "role_hierarchy": []
+  }
+}

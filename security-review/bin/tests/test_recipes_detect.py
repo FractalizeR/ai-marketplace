@@ -255,12 +255,14 @@ class RegistryShape(unittest.TestCase):
         # v3.4.0 (Wave 2-D): routes_authz_matrix, sensitive_columns.
         # Stage 1: schema is 3-level `{kind: {name: {bag_key: ...}}}`. Addons
         # split off into their own namespace under `addon.<addon_name>`.
+        # 5.3.0: authenticators, graphql_resolvers.
         expected_stack_symfony = {
             "voters", "forms", "serializer_groups", "twig_overrides",
             "doctrine_listeners", "firewalls", "trusted_config",
             "messenger_transports",
             "graphql_layer", "admin_authz_coverage",
             "routes_authz_matrix", "sensitive_columns",
+            "authenticators", "graphql_resolvers",
         }
         self.assertEqual(
             set(RECON_BAGS_SCHEMA["stack"]["symfony"].keys()),

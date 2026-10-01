@@ -20,7 +20,12 @@ build_inventory pipeline:
 9. frontend_assets — JS bundles / Stimulus / importmap.
 10. recon_bags.stack.symfony.*: voters, forms, serializer_groups, twig_overrides,
     doctrine_listeners, firewalls, trusted_config (framework request trust
-    boundary), messenger_transports.
+    boundary), messenger_transports, authenticators, graphql_layer,
+    graphql_resolvers.
+
+Entry handlers the extractor did not parse (vendor controllers, configured
+authenticators, `framework.error_controller`) get their file from the Composer
+autoload map (`recon.composer_autoload`); service ids are never resolved.
 
 Framework config (security / framework / twig extensions) is read from
 `debug:config <alias>` when the console runs. Without a console tree the
@@ -44,7 +49,13 @@ from recon.types import (
     SanityProbe,
     StackMatch,
 )
-from recon.graphql_detect import detect_graphql
+from recon.composer_autoload import ComposerAutoload
+from recon.graphql_detect import (
+    GRAPHQL_SYMBOL_RE,
+    detect_graphql,
+    discover_resolvers,
+    resolvers_payload,
+)
 from recon import yaml_emit
 
 
@@ -126,6 +137,23 @@ RECON_BAGS_SCHEMA: dict[str, dict[str, dict[str, SectionSpec]]] = {
             "graphql_layer": SectionSpec(
                 shape="scalar",
                 data_keys=frozenset({"library_name", "schema_files", "resolvers_dir"}),
+                required=False,
+            ),
+            # GraphQL resolver files found by content (recon.graphql_detect);
+            # items stay minimal because a large schema yields hundreds.
+            "graphql_resolvers": SectionSpec(
+                shape="list",
+                item_keys=frozenset({"file", "rule"}),
+                required=False,
+            ),
+            # Authenticator classes: `class_scan` (extractor classes deriving
+            # from AUTHENTICATOR_SYMBOLS) merged by class with `security_config`
+            # (firewall custom_authenticators / access_token.token_handler).
+            # A list bag, not firewalls.source_files: scalar source files under
+            # vendor/ are dropped by the planner, a `package`-labelled item is not.
+            "authenticators": SectionSpec(
+                shape="list",
+                item_keys=frozenset({"class", "file", "line", "firewalls", "origin", "package"}),
                 required=False,
             ),
             # Wave 2-D (3.4.0): per-route effective authz fingerprint.
@@ -324,6 +352,21 @@ def detect(project_root: Path) -> Optional[StackMatch]:
 # Sanity probes: globs vs declared inventory.
 # ---------------------------------------------------------------------------
 
+# Base types of a Symfony authenticator, full FQNs only: short names such as
+# `AuthenticatorInterface` collide with unrelated interfaces of other libraries.
+AUTHENTICATOR_SYMBOLS: tuple[str, ...] = (
+    "Symfony\\Component\\Security\\Http\\Authenticator\\AuthenticatorInterface",
+    "Symfony\\Component\\Security\\Http\\Authenticator\\InteractiveAuthenticatorInterface",
+    "Symfony\\Component\\Security\\Http\\Authenticator\\AbstractAuthenticator",
+    "Symfony\\Component\\Security\\Http\\Authenticator\\AbstractLoginFormAuthenticator",
+    "Symfony\\Component\\Security\\Http\\Authenticator\\AbstractPreAuthenticatedAuthenticator",
+    "Symfony\\Component\\Security\\Http\\AccessToken\\AccessTokenHandlerInterface",
+)
+
+_AUTHENTICATOR_SYMBOL_RE: str = (
+    r"(?<![\\\w])\\?(?:" + "|".join(re.escape(s) for s in AUTHENTICATOR_SYMBOLS) + r")\b"
+)
+
 
 def sanity_probes() -> list[SanityProbe]:
     return [
@@ -424,6 +467,18 @@ def sanity_probes() -> list[SanityProbe]:
                            "app/Entity/**/*.php", "app/**/Entity/*.php"],
             label="symfony.sensitive_columns",
             coverage=False,
+        ),
+        SanityProbe(
+            section_path="recon_bags.stack.symfony.authenticators",
+            glob_patterns=["src/**/*.php", "app/**/*.php"],
+            label="Authenticators",
+            content_filter=_AUTHENTICATOR_SYMBOL_RE,
+        ),
+        SanityProbe(
+            section_path="recon_bags.stack.symfony.graphql_resolvers",
+            glob_patterns=["src/**/*.php", "app/**/*.php"],
+            label="GraphQL resolvers",
+            content_filter=GRAPHQL_SYMBOL_RE,
         ),
     ]
 
@@ -670,6 +725,98 @@ def _attr_first_positional(attr: dict) -> Optional[str]:
     return None
 
 
+def _handler_class(raw: Any) -> str:
+    """`\\Fqn::method`, `[Fqn, method]` or `Fqn` → `Fqn`; anything else → ""."""
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().split("::", 1)[0].lstrip("\\")
+
+
+def _user_excluded(rel: str, patterns: tuple[str, ...]) -> bool:
+    """The user's `--exclude`: a path prefix, or a glob when the entry has
+    `*`/`?`/`[` (same rule as the sanity collector)."""
+    import fnmatch
+    for raw in patterns:
+        pat = raw.strip().strip("/") if isinstance(raw, str) else ""
+        if not pat:
+            continue
+        if any(c in pat for c in "*?["):
+            if fnmatch.fnmatchcase(rel, pat) or fnmatch.fnmatchcase(rel, pat + "/*"):
+                return True
+        elif rel == pat or rel.startswith(pat + "/"):
+            return True
+    return False
+
+
+@dataclass
+class _ClassIndex:
+    """The `--kind=class` extractor pass of `collect_attack_surface`, reused by
+    the authenticator scan instead of a second extractor run."""
+
+    fqn_to_file: dict[str, str]
+    classes: list[dict]
+    failure: Optional[str] = None   # `extractor_failed: class: …` when the pass failed
+
+
+class _HandlerResolver:
+    """Handler class → (file, package): the extractor's class map first, then
+    the Composer autoload map. A file from the autoload map is kept even under
+    EXCLUDE_PATHS (that is where vendor handlers live) but not under the user's
+    `--exclude`. Service ids (no namespace separator) are never looked up — a
+    dot-free id would otherwise be read as a global class name."""
+
+    def __init__(
+        self,
+        fqn_to_file: Optional[dict[str, str]] = None,
+        autoload: Optional[ComposerAutoload] = None,
+        user_exclude: tuple[str, ...] = (),
+    ) -> None:
+        self._fqn_to_file = fqn_to_file or {}
+        self._autoload = autoload
+        self._user_exclude = user_exclude
+        self._unresolved: list[str] = []
+
+    def resolve(self, raw: Any) -> tuple[str, Optional[str]]:
+        cls = _handler_class(raw)
+        if not cls or "\\" not in cls:
+            return "", None
+        known = self._fqn_to_file.get(cls)
+        if known:
+            return known, None
+        if self._autoload is None:
+            return "", None
+        loc = self._autoload.locate(cls)
+        if loc is None:
+            if cls not in self._unresolved:
+                self._unresolved.append(cls)
+            return "", None
+        if _user_excluded(loc.file, self._user_exclude):
+            return "", None
+        return loc.file, loc.package
+
+    def report_unresolved(self, warnings: list[str]) -> None:
+        """One `vendor_unresolved:` warning for the whole run, only when some
+        class stayed unresolved."""
+        if not self._unresolved or self._autoload is None:
+            return
+        names = sorted(self._unresolved)
+        preview = ", ".join(names[:5]) + (f" (+{len(names) - 5} more)" if len(names) > 5 else "")
+        msg = f"vendor_unresolved: {len(names)} handler class(es) not in composer autoload: {preview}"
+        if not self._autoload.available:
+            msg += " (vendor/composer metadata unavailable)"
+        elif self._autoload.unavailable_reasons:
+            msg += " (skipped: " + "; ".join(self._autoload.unavailable_reasons) + ")"
+        warnings.append(msg)
+
+
+def _with_package(item: dict, package: Optional[str]) -> dict:
+    if package:
+        item["package"] = package
+    return item
+
+
 def collect_attack_surface(
     project_root: Path,
     plugin_root: Path,
@@ -679,8 +826,12 @@ def collect_attack_surface(
     *,
     exclude: Optional[tuple[str, ...]] = None,
     session: Optional[ConsoleSession] = None,
-) -> tuple[list[dict], list[str]]:
-    """Build attack_surface items. Returns (items, extractor_failures).
+    autoload: Optional[ComposerAutoload] = None,
+) -> tuple[list[dict], list[str], _ClassIndex, _HandlerResolver]:
+    """Build attack_surface items. Returns (items, extractor_failures,
+    class_index, resolver); the caller reuses the class index and the resolver
+    for authenticators / error_handler and emits the resolver's single
+    `vendor_unresolved` warning once every handler has been resolved.
 
     `console_runner` is a `sandbox.ConsoleRunner`. Console enrichment runs only
     when its mode is not "disabled"; the runner already encodes WHERE the
@@ -730,9 +881,11 @@ def collect_attack_surface(
         plugin_root, project_root, "class", project_root, exclude=exclude,
     )
     fqn_to_file: dict[str, str] = {}
+    class_index = _ClassIndex(fqn_to_file=fqn_to_file, classes=[])
     if classes_warn:
         warnings.append(classes_warn)
-        extractor_failures.append(f"extractor_failed: class: {classes_warn}")
+        class_index.failure = f"extractor_failed: class: {classes_warn}"
+        extractor_failures.append(class_index.failure)
     elif classes_data:
         sources_used.append("extract_php_metadata.php:class")
         # fqn → file over ALL classes (pre-classification), so console
@@ -744,6 +897,7 @@ def collect_attack_surface(
             _frel = _to_relative(cls.get("file"), project_root)
             if _fqn and _frel and not _is_excluded(_frel, EXCLUDE_PATHS):
                 fqn_to_file[_fqn] = _frel
+                class_index.classes.append(cls)
         seen_admin_classes: set[str] = set()
         for cls in classes_data.get("items", []):
             kind = _classify_kind(cls, {})
@@ -816,13 +970,15 @@ def collect_attack_surface(
                     "line": line,
                 })
 
+    resolver = _HandlerResolver(fqn_to_file, autoload, tuple(exclude or ()))
+
     # 3. console enrichment (optional, environment-aware).
     if getattr(console_runner, "mode", "disabled") != "disabled":
         if session is None:
             session = ConsoleSession(console_runner, sources_used, warnings)
         _enrich_via_console(
             project_root, items, sources_used, warnings, session,
-            fqn_to_file,
+            fqn_to_file, resolver=resolver,
         )
     else:
         reason = getattr(console_runner, "disabled_reason", None) or ""
@@ -835,7 +991,7 @@ def collect_attack_surface(
                 "enumeration NOT performed; static route set may be incomplete"
             )
 
-    return items, extractor_failures
+    return items, extractor_failures, class_index, resolver
 
 
 def _route_item(
@@ -882,11 +1038,16 @@ def _enrich_via_console(
     warnings: list[str],
     session: ConsoleSession,
     fqn_to_file: Optional[dict[str, str]] = None,
+    *,
+    resolver: Optional[_HandlerResolver] = None,
 ) -> None:
     """Run console probes via `session` and fold their output into `items`.
     Per-command failures are captured in `warnings` (by the session), not
     raised — degraded gracefully. The smoke probe is the session's, shared
     with the config sections, so it runs once per inventory.
+
+    A route's file comes from `resolver` (class map, then Composer autoload);
+    without one, from `fqn_to_file` only. A vendor file carries `package`.
 
     SECURITY: caller must have decided that running console is safe and chosen
     the execution environment (`runner.mode != "disabled"`). This DOES boot the
@@ -894,6 +1055,8 @@ def _enrich_via_console(
     """
     if not session.ok:
         return
+    if resolver is None:
+        resolver = _HandlerResolver(fqn_to_file)
 
     # debug:router for additional routes.
     out = session.run(["debug:router", "--format=json"])
@@ -927,12 +1090,10 @@ def _enrich_via_console(
                 if key in seen:
                     continue
                 seen.add(key)
-                # Resolve the source file from the controller FQN (debug:router
-                # gives `Fqn::method` and no file). Leaves "" when unresolved.
-                cls_fqn = controller.split("::", 1)[0].lstrip("\\") if controller else ""
-                file_rel = (fqn_to_file or {}).get(cls_fqn, "")
+                # debug:router gives `Fqn::method` and no file. Leaves "" when unresolved.
+                file_rel, package = resolver.resolve(controller)
                 method_str = info.get("method") or ""
-                items.append({
+                items.append(_with_package({
                     "kind": "http_route",
                     "surface_type": "entry",
                     "identifier": identifier,
@@ -942,7 +1103,7 @@ def _enrich_via_console(
                     "guards": [],
                     "source": "console:debug_router",
                     "line": 0,
-                })
+                }, package))
 
 
 # ---------------------------------------------------------------------------
@@ -1110,6 +1271,171 @@ def collect_auth_layer_and_firewalls(
     return auth_layer, firewalls_payload
 
 
+
+
+def _configured_authenticators(tree: dict) -> dict[str, list[str]]:
+    """Handler id/FQN → firewall names, from each firewall's
+    `custom_authenticators` and `access_token.token_handler`. A token handler
+    given as a built-in (`oidc`, `oidc_user_info`, `cas`) names no class."""
+    out: dict[str, list[str]] = {}
+    firewalls = tree.get("firewalls") if isinstance(tree.get("firewalls"), dict) else {}
+    for name, node in firewalls.items():
+        if not isinstance(node, dict):
+            continue
+        refs: list[Any] = []
+        custom = node.get("custom_authenticators")
+        refs.extend(custom if isinstance(custom, list) else [custom])
+        access_token = node.get("access_token")
+        if isinstance(access_token, dict):
+            handler = access_token.get("token_handler")
+            refs.append(handler.get("id") if isinstance(handler, dict) else handler)
+        for ref in refs:
+            if not isinstance(ref, str) or not ref.strip():
+                continue
+            ref = ref.strip().lstrip("\\")
+            fws = out.setdefault(ref, [])
+            if name not in fws:
+                fws.append(name)
+    return out
+
+
+def _authenticator_classes(classes: list[dict]) -> dict[str, dict]:
+    """Project classes deriving from AUTHENTICATOR_SYMBOLS, abstract bases
+    included (the base usually holds the credential check). Subclasses of a
+    project base are followed to a fixpoint: the extractor's parent chain stops
+    at the first class it did not parse, so it carries no interface of the base."""
+    symbols = set(AUTHENTICATOR_SYMBOLS)
+    found: dict[str, dict] = {}
+    candidates = [c for c in classes if (c.get("kind") or "class") == "class" and c.get("fqn")]
+    changed = True
+    while changed:
+        changed = False
+        for cls in candidates:
+            fqn = cls["fqn"]
+            if fqn in found:
+                continue
+            bases = {cls.get("extends") or "", *(cls.get("parent_chain") or []),
+                     *(cls.get("implements") or [])}
+            if bases & symbols or bases & found.keys():
+                found[fqn] = cls
+                changed = True
+    return found
+
+
+def collect_authenticators(
+    class_index: _ClassIndex,
+    resolver: _HandlerResolver,
+    security: "_SecurityConfig",
+) -> SectionPayload:
+    """`recon_bags.stack.symfony.authenticators`: class_scan ∪ security_config,
+    one item per class (`origin: both` when both sources name it).
+
+    `partial` when the class pass failed (`extractor_failed: class: …`; the
+    configured authenticators are kept) or the security config has no tree
+    (`config_uninterpreted: security: …`; class_scan only). `source_files` names
+    the security config files, so an uninterpreted gap points at them rather
+    than at the whole source tree."""
+    items: dict[str, dict] = {}
+    for fqn, cls in _authenticator_classes(class_index.classes).items():
+        items[fqn] = {
+            "class": fqn,
+            "file": class_index.fqn_to_file.get(fqn, ""),
+            "line": cls.get("line") or 0,
+            "firewalls": [],
+            "origin": "class_scan",
+        }
+
+    res = security.resolution
+    if res.mode == "tree" and isinstance(res.tree, dict):
+        line_of = {c.get("fqn"): c.get("line") for c in class_index.classes}
+        for ref, firewalls in _configured_authenticators(res.tree).items():
+            item = items.get(ref)
+            if item is not None:
+                item["origin"] = "both"
+                item["firewalls"] = sorted(set(item["firewalls"]) | set(firewalls))
+                continue
+            file_rel, package = resolver.resolve(ref)
+            parsed = line_of.get(ref) if file_rel == class_index.fqn_to_file.get(ref) else None
+            items[ref] = _with_package({
+                "class": ref,
+                "file": file_rel,
+                "line": parsed or 0,
+                "firewalls": sorted(firewalls),
+                "origin": "security_config",
+            }, package)
+
+    reasons: list[str] = []
+    if class_index.failure:
+        reasons.append(class_index.failure)
+    if res.mode == "uninterpreted":
+        reasons.append(_uninterpreted_reason(res))
+    elif res.mode == "tree" and res.env_gap:
+        reasons.append(res.env_gap)
+    ordered = [items[k] for k in sorted(items)]
+    evidence = list(res.evidence) or None
+    if reasons:
+        return SectionPayload(
+            status="partial", items=ordered, reason="; ".join(reasons), source_files=evidence,
+        )
+    if ordered:
+        return SectionPayload(status="ok", items=ordered, source_files=evidence)
+    return SectionPayload(
+        status="none", items=[],
+        reason="no authenticator classes or configured custom authenticators",
+        source_files=evidence,
+    )
+
+
+# FrameworkBundle's own error controller service: not a project entry point.
+_DEFAULT_ERROR_CONTROLLER = "error_controller"
+
+
+def collect_error_handler(
+    session: Optional[ConsoleSession], resolver: _HandlerResolver,
+) -> Optional[dict]:
+    """`framework.error_controller` as an attack_surface `error_handler` item,
+    read from the `framework` tree the session already fetched. No console, no
+    tree, or the default service → None (the setting is not interpreted
+    statically)."""
+    if session is None:
+        return None
+    tree = session.extension_config("framework", quiet=True)
+    value = tree.get("error_controller") if isinstance(tree, dict) else None
+    if not isinstance(value, str) or not value.strip() or value.strip() == _DEFAULT_ERROR_CONTROLLER:
+        return None
+    value = value.strip()
+    file_rel, package = resolver.resolve(value)
+    return _with_package({
+        "kind": "error_handler",
+        "surface_type": "entry",
+        "identifier": "framework.error_controller",
+        "handler": value,
+        "file": file_rel,
+        "methods": [],
+        "guards": [],
+        "source": "console:debug_config",
+        "line": 0,
+    }, package)
+
+
+def collect_graphql(
+    project_root: Path, exclude: Optional[tuple[str, ...]] = None,
+) -> tuple[Optional[SectionPayload], SectionPayload]:
+    """(graphql_layer or None, graphql_resolvers). The layer's source files
+    are composer.json plus the schema files (schema-first directives carry
+    authorization); resolvers are found by content whether or not a library
+    is declared."""
+    gql = detect_graphql(project_root)
+    library = gql["library_name"] if gql else None
+    layer = None
+    if gql is not None:
+        layer = SectionPayload(
+            status="ok", data=gql, source_files=["composer.json", *gql["schema_files"]],
+        )
+    scan = discover_resolvers(
+        project_root, SOURCE_ROOTS, exclude=tuple(exclude or ()), library=library,
+    )
+    return layer, resolvers_payload(scan, library)
 
 
 def collect_trusted_config(
@@ -2031,7 +2357,11 @@ def collect_secrets(
             "is_real_secret yes/no, severity (info/medium/critical), sink_kind. "
             "Credential values in `snippet` are masked as `<redacted:N>` (N = length); "
             "Read the file at `line` when classifying needs the value itself. "
-            "Promote real secrets into items with status=ok."
+            "Write the classified entries to `data.hardcoded_secrets` as {file, line, key, "
+            "is_real_secret, severity, sink_kind, note} without `snippet` or the value, add "
+            "the file of each real secret to `source_files`, and do not add an `items` key. "
+            "The committed .env and the security config files are already listed in "
+            "source_files."
         ),
         data=data,
         source_files=[*([".env"] if dotenv_committed else []), *security.resolution.evidence],
@@ -3092,6 +3422,7 @@ def build_inventory(
         )
 
     files = _list_php_files(project_root)
+    autoload = ComposerAutoload.load(project_root)
 
     # One session per run: a single smoke probe shared by console enrichment
     # and the config sections. None for a disabled runner — its reason
@@ -3106,9 +3437,9 @@ def build_inventory(
     # 1. attack_surface.
     # `console_disabled_by_flag` is appended by the utility (cmd_inventory),
     # not the recipe, so we don't emit it here to avoid duplication.
-    attack_items, attack_extractor_failures = collect_attack_surface(
+    attack_items, attack_extractor_failures, class_index, resolver = collect_attack_surface(
         project_root, plugin_root, sources_used, warnings, console_runner,
-        exclude=exclude, session=session,
+        exclude=exclude, session=session, autoload=autoload,
     )
 
     # 2. data_access.
@@ -3150,6 +3481,11 @@ def build_inventory(
         project_root, session=session, warnings=warnings,
     )
     msg_payload = collect_messenger_transports(project_root, session=session, warnings=warnings)
+    authenticators_payload = collect_authenticators(class_index, resolver, security_config)
+    error_handler_item = collect_error_handler(session, resolver)
+    if error_handler_item is not None:
+        attack_items.append(error_handler_item)
+    resolver.report_unresolved(warnings)
     listeners_payload = collect_doctrine_listeners(project_root, plugin_root, warnings, exclude=exclude)
     easyadmin_crud_payload = collect_easyadmin_crud_controllers(
         project_root, plugin_root, warnings, exclude=exclude,
@@ -3211,6 +3547,7 @@ def build_inventory(
         "admin_authz_coverage": admin_authz_payload,
         "routes_authz_matrix": routes_authz_payload,
         "sensitive_columns": sensitive_columns_payload,
+        "authenticators": authenticators_payload,
     }
     addon_easyadmin: dict[str, SectionPayload] = {
         "crud_controllers": easyadmin_crud_payload,
@@ -3222,15 +3559,12 @@ def build_inventory(
         "resources": api_platform_resources_payload,
     }
 
-    # Optional graphql_layer — present only when a known PHP GraphQL library
-    # is in composer.json (api-platform/core, webonyx/graphql-php).
-    gql = detect_graphql(project_root)
-    if gql is not None:
-        stack_symfony["graphql_layer"] = SectionPayload(
-            status="ok",
-            data=gql,
-            source_files=["composer.json"],
-        )
+    # graphql_layer only when a known PHP GraphQL library is in composer.json;
+    # graphql_resolvers always (a transitive webonyx is found by content too).
+    graphql_layer_payload, graphql_resolvers_payload = collect_graphql(project_root, exclude)
+    if graphql_layer_payload is not None:
+        stack_symfony["graphql_layer"] = graphql_layer_payload
+    stack_symfony["graphql_resolvers"] = graphql_resolvers_payload
 
     recon_bags: dict[str, dict[str, dict[str, SectionPayload]]] = {
         "stack": {"symfony": stack_symfony},

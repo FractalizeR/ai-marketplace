@@ -37,6 +37,8 @@ FIX_ADM = THIS_DIR / "fixtures" / "symfony_admin"
 FIX_SONATA = THIS_DIR / "fixtures" / "symfony_sonata_admin"
 FIX_HOSTILE = THIS_DIR / "fixtures" / "symfony_hostile_console"
 FIX_HIDDEN_DIRS = THIS_DIR / "fixtures" / "symfony_hidden_dirs"
+FIX_VENDOR_ENTRY = THIS_DIR / "fixtures" / "symfony_vendor_entry" / "project"
+VENDOR_ENTRY_CONSOLE = THIS_DIR / "fixtures" / "symfony_vendor_entry" / "console" / "fake_console.py"
 
 sys.path.insert(0, str(BIN_DIR))
 from validate_context import parse_yaml_subset, FRONTMATTER_RE  # noqa: E402
@@ -1450,6 +1452,496 @@ class UnemittableKeysAreDroppedNotFatal(unittest.TestCase):
             _drop_unemittable_keys(rules, rel_hint="access_control", warnings=warnings), rules
         )
         self.assertEqual(warnings, [])
+
+
+class _FakeSession:
+    """Stands in for ConsoleSession where only cached config trees matter."""
+
+    def __init__(self, trees: dict):
+        self._trees = trees
+
+    def extension_config(self, alias: str, *, quiet: bool = False):
+        return self._trees.get(alias)
+
+
+def _vendor_router(controllers: dict[str, object]) -> str:
+    import json
+    return json.dumps({
+        name: {"path": f"/{name}", "method": "GET", "defaults": {"_controller": ctrl}}
+        for name, ctrl in controllers.items()
+    })
+
+
+class VendorHandlerResolution(unittest.TestCase):
+    """debug:router handlers the extractor did not parse resolve through the
+    Composer autoload map: vendor file + `package`, never a guessed path."""
+
+    def _enrich(self, project_root: Path, controllers: dict[str, object], *,
+                fqn_to_file=None, user_exclude=()):
+        from unittest import mock
+        from recon import sandbox
+        from recon.composer_autoload import ComposerAutoload
+
+        def fake_run(runner, args):
+            if args[:1] == ["debug:router"]:
+                return _vendor_router(controllers), None
+            return None, None
+
+        items: list[dict] = []
+        sources: list[str] = []
+        warnings: list[str] = []
+        autoload = ComposerAutoload.load(project_root)
+        resolver = recipe_symfony._HandlerResolver(fqn_to_file or {}, autoload, tuple(user_exclude))
+        with mock.patch.object(sandbox, "try_console_smoke", return_value=(True, None)), \
+             mock.patch.object(sandbox, "run_console_command", side_effect=fake_run):
+            session = recipe_symfony.ConsoleSession(object(), sources, warnings)
+            recipe_symfony._enrich_via_console(
+                project_root, items, sources, warnings, session, fqn_to_file, resolver=resolver,
+            )
+        resolver.report_unresolved(warnings)
+        return {it["identifier"]: it for it in items}, warnings
+
+    def test_psr4_vendor_controller_gets_file_and_package(self):
+        routes, warnings = self._enrich(FIX_VENDOR_ENTRY, {
+            "health": "Acme\\HealthBundle\\Controller\\HealthController::check",
+        })
+        self.assertEqual(routes["health"]["file"],
+                         "vendor/acme/health-bundle/src/Controller/HealthController.php")
+        self.assertEqual(routes["health"]["package"], "acme/health-bundle")
+        self.assertEqual(warnings, [])
+
+    def test_classmap_only_vendor_class_gets_file_and_package(self):
+        # acme/security-bundle declares no psr-4: only the optimized classmap knows the class.
+        routes, warnings = self._enrich(FIX_VENDOR_ENTRY, {
+            "key": ["Acme\\SecurityBundle\\Security\\ApiKeyAuthenticator", "start"],
+        })
+        self.assertEqual(routes["key"]["file"],
+                         "vendor/acme/security-bundle/src/Security/ApiKeyAuthenticator.php")
+        self.assertEqual(routes["key"]["package"], "acme/security-bundle")
+        self.assertEqual(warnings, [])
+
+    def test_unresolved_vendor_class_stays_empty_with_one_warning(self):
+        routes, warnings = self._enrich(FIX_VENDOR_ENTRY, {
+            "gone_a": "Acme\\GoneBundle\\Controller\\GoneController::a",
+            "gone_b": "\\Acme\\GoneBundle\\Controller\\GoneController::b",
+            "gone_c": "Acme\\GoneBundle\\Controller\\OtherController::c",
+        })
+        self.assertEqual(routes["gone_a"]["file"], "")
+        self.assertNotIn("package", routes["gone_a"])
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertTrue(warnings[0].startswith(
+            "vendor_unresolved: 2 handler class(es) not in composer autoload: "
+            "Acme\\GoneBundle\\Controller\\GoneController, Acme\\GoneBundle\\Controller\\OtherController"
+        ), warnings[0])
+        self.assertNotIn("metadata unavailable", warnings[0])
+
+    def test_no_vendor_metadata_marks_the_warning(self):
+        with tempfile.TemporaryDirectory() as td:
+            routes, warnings = self._enrich(Path(td), {
+                "gone": "Acme\\GoneBundle\\Controller\\GoneController::a",
+            })
+        self.assertEqual(routes["gone"]["file"], "")
+        self.assertEqual(len(warnings), 1, warnings)
+        self.assertIn("(vendor/composer metadata unavailable)", warnings[0])
+
+    def test_no_warning_without_vendor_when_nothing_needs_it(self):
+        # No vendor/ at all, only service ids and App classes from the class map.
+        with tempfile.TemporaryDirectory() as td:
+            routes, warnings = self._enrich(Path(td), {
+                "profiler": "web_profiler.controller.profiler::panelAction",
+                "preview": "error_controller::preview",
+                "home": "App\\Controller\\HomeController::index",
+            }, fqn_to_file={"App\\Controller\\HomeController": "src/Controller/HomeController.php"})
+        self.assertEqual(warnings, [])
+        self.assertEqual(routes["home"]["file"], "src/Controller/HomeController.php")
+        self.assertNotIn("package", routes["home"])
+
+    def test_service_ids_are_never_looked_up(self):
+        from unittest import mock
+        from recon.composer_autoload import ComposerAutoload
+        with mock.patch.object(ComposerAutoload, "locate", return_value=None) as locate:
+            routes, warnings = self._enrich(FIX_VENDOR_ENTRY, {
+                "profiler": "web_profiler.controller.profiler::panelAction",
+                "preview": "error_controller::preview",
+            })
+        locate.assert_not_called()
+        self.assertEqual(routes["profiler"]["file"], "")
+        self.assertEqual(routes["preview"]["file"], "")
+        self.assertEqual(warnings, [])
+
+    def test_class_map_wins_over_autoload(self):
+        routes, _ = self._enrich(FIX_VENDOR_ENTRY, {
+            "home": "App\\Controller\\HomeController::index",
+        }, fqn_to_file={"App\\Controller\\HomeController": "src/Controller/HomeController.php"})
+        self.assertEqual(routes["home"]["file"], "src/Controller/HomeController.php")
+
+    def test_root_autoload_file_under_user_exclude_is_not_routed(self):
+        # App\ class the extractor skipped because the user excluded its directory.
+        routes, warnings = self._enrich(FIX_VENDOR_ENTRY, {
+            "home": "App\\Controller\\HomeController::index",
+        }, user_exclude=("src/Controller",))
+        self.assertEqual(routes["home"]["file"], "")
+        self.assertEqual(warnings, [])
+
+    def test_root_autoload_resolves_app_class_missing_from_class_map(self):
+        routes, warnings = self._enrich(FIX_VENDOR_ENTRY, {
+            "home": "App\\Controller\\HomeController::index",
+        })
+        self.assertEqual(routes["home"]["file"], "src/Controller/HomeController.php")
+        self.assertNotIn("package", routes["home"])
+        self.assertEqual(warnings, [])
+
+
+def _security(mode: str, tree=None, *, why: str = "", env_gap=None):
+    res = recipe_symfony._ConfigResolution(
+        "security", mode, ["config/packages/security.yaml"] if mode != "absent" else [],
+        tree, env_gap, why=why,
+    )
+    return recipe_symfony._SecurityConfig(res, None)
+
+
+def _class(fqn: str, file: str, *, extends=None, parent_chain=(), implements=(), abstract=False, line=7):
+    return {"fqn": fqn, "kind": "class", "file": file, "line": line, "extends": extends,
+            "parent_chain": list(parent_chain), "implements": list(implements),
+            "is_abstract": abstract}
+
+
+_SF_AUTH = "Symfony\\Component\\Security\\Http\\Authenticator\\"
+
+
+class AuthenticatorsBag(unittest.TestCase):
+    """`recon_bags.stack.symfony.authenticators`: class_scan ∪ security_config."""
+
+    def _index(self, classes, failure=None):
+        return recipe_symfony._ClassIndex(
+            fqn_to_file={c["fqn"]: c["file"] for c in classes}, classes=classes, failure=failure,
+        )
+
+    def _resolver(self, index):
+        from recon.composer_autoload import ComposerAutoload
+        return recipe_symfony._HandlerResolver(
+            index.fqn_to_file, ComposerAutoload.load(FIX_VENDOR_ENTRY),
+        )
+
+    def _classes(self):
+        return [
+            _class("App\\Security\\Base", "src/Security/Base.php",
+                   implements=[_SF_AUTH + "AuthenticatorInterface"], abstract=True),
+            _class("App\\Security\\Child", "src/Security/Child.php",
+                   extends="App\\Security\\Base", parent_chain=["App\\Security\\Base"]),
+            _class("App\\Security\\GrandChild", "src/Security/GrandChild.php",
+                   extends="App\\Security\\Child",
+                   parent_chain=["App\\Security\\Child", "App\\Security\\Base"]),
+            _class("App\\Security\\Login", "src/Security/Login.php",
+                   extends=_SF_AUTH + "AbstractLoginFormAuthenticator",
+                   parent_chain=[_SF_AUTH + "AbstractLoginFormAuthenticator"]),
+            _class("App\\Sso\\Ticket", "src/Sso/Ticket.php", implements=["App\\Sso\\AuthenticatorInterface"]),
+        ]
+
+    def _tree(self):
+        return {"firewalls": {
+            "api": {"custom_authenticators": [
+                "App\\Security\\Login", "\\Acme\\SecurityBundle\\Security\\ApiKeyAuthenticator",
+            ]},
+            "partner": {"custom_authenticators": ["acme.partner_authenticator"],
+                        "access_token": {"token_handler": {"id": "App\\Security\\Login"}}},
+            "plain": {"access_token": {"token_handler": "acme.token_handler"}},
+            "oidc": {"access_token": {"token_handler": {"oidc": {"claim": "email"}}}},
+            "dev": {"security": False, "custom_authenticators": []},
+        }}
+
+    def test_class_scan_follows_project_bases_and_keeps_abstract(self):
+        index = self._index(self._classes())
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index), _security("absent"),
+        )
+        self.assertEqual(payload.status, "ok")
+        by_class = {it["class"]: it for it in payload.items}
+        self.assertEqual(set(by_class), {
+            "App\\Security\\Base", "App\\Security\\Child", "App\\Security\\GrandChild",
+            "App\\Security\\Login",
+        })
+        self.assertEqual(by_class["App\\Security\\Base"]["origin"], "class_scan")
+        self.assertEqual(by_class["App\\Security\\Base"]["firewalls"], [])
+        self.assertEqual(by_class["App\\Security\\Base"]["file"], "src/Security/Base.php")
+        self.assertIsNone(payload.source_files)
+
+    def test_security_tree_merges_by_class(self):
+        index = self._index(self._classes())
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index), _security("tree", self._tree()),
+        )
+        self.assertEqual(payload.status, "ok")
+        self.assertEqual(payload.source_files, ["config/packages/security.yaml"])
+        by_class = {it["class"]: it for it in payload.items}
+        login = by_class["App\\Security\\Login"]
+        self.assertEqual(login["origin"], "both")
+        self.assertEqual(login["firewalls"], ["api", "partner"])
+        self.assertEqual(login["file"], "src/Security/Login.php")
+        vendor = by_class["Acme\\SecurityBundle\\Security\\ApiKeyAuthenticator"]
+        self.assertEqual(vendor["origin"], "security_config")
+        self.assertEqual(vendor["file"], "vendor/acme/security-bundle/src/Security/ApiKeyAuthenticator.php")
+        self.assertEqual(vendor["package"], "acme/security-bundle")
+        self.assertEqual(vendor["line"], 0)
+        for service_id, firewall in (("acme.partner_authenticator", "partner"),
+                                     ("acme.token_handler", "plain")):
+            self.assertEqual(by_class[service_id]["file"], "", service_id)
+            self.assertEqual(by_class[service_id]["firewalls"], [firewall])
+            self.assertNotIn("package", by_class[service_id])
+        # Built-in token handlers (oidc, cas, …) name no class.
+        self.assertFalse(any("oidc" in c for c in by_class))
+        self.assertEqual([it["class"] for it in payload.items], sorted(by_class))
+
+    def test_configured_project_class_outside_class_scan_keeps_its_line(self):
+        classes = [_class("App\\Security\\Odd", "src/Security/Odd.php", line=21)]
+        index = self._index(classes)
+        tree = {"firewalls": {"main": {"custom_authenticators": ["App\\Security\\Odd"]}}}
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index), _security("tree", tree),
+        )
+        item = payload.items[0]
+        self.assertEqual((item["origin"], item["file"], item["line"]),
+                         ("security_config", "src/Security/Odd.php", 21))
+
+    def test_uninterpreted_security_is_partial_with_class_scan_only(self):
+        index = self._index(self._classes())
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index), _security("uninterpreted", why="no_console"),
+        )
+        self.assertEqual(payload.status, "partial")
+        self.assertEqual(payload.reason, "config_uninterpreted: security: no_console")
+        self.assertTrue(all(it["origin"] == "class_scan" for it in payload.items))
+        self.assertEqual(payload.source_files, ["config/packages/security.yaml"])
+
+    def test_extractor_failure_is_partial_and_keeps_configured_items(self):
+        index = self._index([], failure="extractor_failed: class: extract_php_metadata timed out")
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index), _security("tree", self._tree()),
+        )
+        self.assertEqual(payload.status, "partial")
+        self.assertTrue(payload.reason.startswith("extractor_failed: class: "), payload.reason)
+        self.assertIn("Acme\\SecurityBundle\\Security\\ApiKeyAuthenticator",
+                      {it["class"] for it in payload.items})
+
+    def test_env_gap_is_partial(self):
+        index = self._index(self._classes())
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index),
+            _security("tree", self._tree(), env_gap="config_env_dev_only: security"),
+        )
+        self.assertEqual(payload.status, "partial")
+        self.assertEqual(payload.reason, "config_env_dev_only: security")
+
+    def test_nothing_found_is_none(self):
+        index = self._index([])
+        payload = recipe_symfony.collect_authenticators(
+            index, self._resolver(index), _security("absent"),
+        )
+        self.assertEqual(payload.status, "none")
+        self.assertEqual(payload.items, [])
+
+    def test_probe_universe_is_full_fqn_files_only(self):
+        from validate_context import _filter_by_content, _glob_files
+        probe = next(p for p in recipe_symfony.sanity_probes() if p.label == "Authenticators")
+        found = _filter_by_content(
+            FIX_VENDOR_ENTRY,
+            _glob_files(FIX_VENDOR_ENTRY, probe.glob_patterns, recipe_symfony.EXCLUDE_PATHS),
+            probe.content_filter,
+        )
+        self.assertEqual(found, {
+            "src/Security/AbstractSignedAuthenticator.php",
+            "src/Security/ApiTokenAuthenticator.php",
+            "src/Security/SignedTokenHandler.php",
+        })
+
+
+class ErrorHandlerItem(unittest.TestCase):
+    """`framework.error_controller` → attack_surface `error_handler` item."""
+
+    def _resolver(self):
+        from recon.composer_autoload import ComposerAutoload
+        return recipe_symfony._HandlerResolver({}, ComposerAutoload.load(FIX_VENDOR_ENTRY))
+
+    def test_vendor_error_controller_becomes_an_item(self):
+        item = recipe_symfony.collect_error_handler(
+            _FakeSession({"framework": {
+                "error_controller": "Acme\\ErrorBundle\\Controller\\ErrorController::show",
+            }}),
+            self._resolver(),
+        )
+        self.assertEqual(item, {
+            "kind": "error_handler",
+            "surface_type": "entry",
+            "identifier": "framework.error_controller",
+            "handler": "Acme\\ErrorBundle\\Controller\\ErrorController::show",
+            "file": "vendor/acme/error-bundle/src/Controller/ErrorController.php",
+            "methods": [],
+            "guards": [],
+            "source": "console:debug_config",
+            "line": 0,
+            "package": "acme/error-bundle",
+        })
+
+    def test_default_null_or_missing_tree_gives_no_item(self):
+        resolver = self._resolver()
+        for trees in ({"framework": {"error_controller": "error_controller"}},
+                      {"framework": {"error_controller": None}},
+                      {"framework": {}},
+                      {}):
+            self.assertIsNone(recipe_symfony.collect_error_handler(_FakeSession(trees), resolver), trees)
+        self.assertIsNone(recipe_symfony.collect_error_handler(None, resolver))
+
+    def test_custom_service_id_is_an_item_without_file(self):
+        item = recipe_symfony.collect_error_handler(
+            _FakeSession({"framework": {"error_controller": "acme.error_controller"}}),
+            self._resolver(),
+        )
+        self.assertEqual(item["file"], "")
+        self.assertNotIn("package", item)
+
+
+class GraphqlSections(unittest.TestCase):
+    def test_layer_routes_composer_json_and_schema_files(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "composer.json").write_text(json.dumps({"require": {"nuwave/lighthouse": "^6"}}))
+            (root / "graphql").mkdir()
+            (root / "graphql" / "schema.graphql").write_text("type Query { me: User @guard }\n")
+            layer, resolvers = recipe_symfony.collect_graphql(root)
+        self.assertEqual(layer.status, "ok")
+        self.assertEqual(layer.source_files, ["composer.json", "graphql/schema.graphql"])
+        self.assertEqual(resolvers.status, "partial")
+
+    def test_resolvers_found_without_a_declared_library(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src" / "Api").mkdir(parents=True)
+            (root / "src" / "Api" / "Field.php").write_text(
+                "<?php\nuse GraphQL\\Type\\Definition\\ResolveInfo;\n"
+                "final class Field { public function __invoke($root, array $args, $ctx, ResolveInfo $info) {} }\n"
+            )
+            layer, resolvers = recipe_symfony.collect_graphql(root)
+        self.assertIsNone(layer)
+        self.assertEqual(resolvers.status, "ok")
+        self.assertEqual(resolvers.items, [{"file": "src/Api/Field.php", "rule": "webonyx_signature"}])
+
+    def test_user_exclude_applies(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "src" / "Legacy").mkdir(parents=True)
+            (root / "src" / "Legacy" / "Field.php").write_text(
+                "<?php\nuse GraphQL\\Type\\Definition\\ResolveInfo;\n"
+                "function f($root, array $args, $ctx, ResolveInfo $info) {}\n"
+            )
+            _, resolvers = recipe_symfony.collect_graphql(root, ("src/Legacy",))
+        self.assertEqual(resolvers.status, "none")
+
+
+class SecretsHint(unittest.TestCase):
+    def test_hint_routes_classified_secrets_to_data_not_items(self):
+        with tempfile.TemporaryDirectory() as td:
+            payload = recipe_symfony.collect_secrets(Path(td), [], [])
+        hint = payload.enrichment_hint
+        self.assertNotIn("Promote real secrets into items", hint)
+        self.assertIn("`data.hardcoded_secrets`", hint)
+        self.assertIn("without `snippet` or the value", hint)
+        self.assertIn("do not add an `items` key", hint)
+
+
+@unittest.skipUnless(shutil.which("php"), "php not on PATH")
+class VendorEntryFixtureRecon(unittest.TestCase):
+    """Full recon on `symfony_vendor_entry` with its stand-in console and without
+    a console: inventory, validation and sanity."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.runs = {}
+        for name, extra in (
+            ("console", (f"--console-cmd={sys.executable} {VENDOR_ENTRY_CONSOLE}",)),
+            ("no_console", ("--no-console",)),
+        ):
+            review_root = Path(cls.tmp.name) / name
+            proc = _run_recipe(FIX_VENDOR_ENTRY, review_root, *extra)
+            assert proc.returncode == 0, proc.stderr
+            cls.runs[name] = (review_root, (review_root / "CONTEXT.md").read_text(encoding="utf-8"))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _payload(self, run, section):
+        return _section_payload(self.runs[run][1], section)
+
+    def _sanity(self, run):
+        from validate_context import sanity_check, validate_context_file
+        review_root = self.runs[run][0]
+        self.assertTrue(validate_context_file(review_root / "CONTEXT.md").ok())
+        res = sanity_check(review_root, project_root=FIX_VENDOR_ENTRY)
+        self.assertTrue(res.ok(), res.errors)
+        return res
+
+    def test_console_routes_resolve_vendor_files(self):
+        items = {it["identifier"]: it for it in self._payload("console", "attack_surface")["items"]}
+        self.assertEqual(items["acme_health_check"]["package"], "acme/health-bundle")
+        self.assertEqual(items["acme_health_check"]["file"],
+                         "vendor/acme/health-bundle/src/Controller/HealthController.php")
+        self.assertEqual(items["legacy_redirect"]["package"], "symfony/framework-bundle")
+        self.assertEqual(items["_profiler"]["file"], "")
+        self.assertEqual(items["_preview_error"]["file"], "")
+        error = items["framework.error_controller"]
+        self.assertEqual((error["kind"], error["package"]), ("error_handler", "acme/error-bundle"))
+        fm, _ = _read_context(self.runs["console"][0])
+        self.assertEqual(fm["warnings"], [])
+
+    def test_console_authenticators(self):
+        payload = self._payload("console", "recon_bags.stack.symfony.authenticators")
+        self.assertEqual(payload["status"], "ok")
+        by_class = {it["class"]: it for it in payload["items"]}
+        self.assertEqual(by_class["App\\Security\\ApiTokenAuthenticator"]["origin"], "both")
+        self.assertEqual(by_class["App\\Security\\PartnerAuthenticator"]["origin"], "class_scan")
+        self.assertEqual(by_class["App\\Security\\SignedTokenHandler"]["firewalls"], ["partner"])
+        self.assertEqual(by_class["Acme\\SecurityBundle\\Security\\ApiKeyAuthenticator"]["package"],
+                         "acme/security-bundle")
+        self.assertNotIn("App\\Sso\\TicketAuthenticator", by_class)
+
+    def test_console_sanity_reports_service_ids_only(self):
+        res = self._sanity("console")
+        self.assertEqual(res.gaps, [])
+        self.assertIn(
+            "sanity[entry_files]: 3 route(s) handled by service ids, no file resolved: "
+            "acme.partner_authenticator, error_controller, web_profiler.controller.profiler",
+            res.warnings,
+        )
+        self.assertFalse(any("not on disk" in w for w in res.warnings), res.warnings)
+
+    def test_no_console_authenticators_partial_class_scan(self):
+        payload = self._payload("no_console", "recon_bags.stack.symfony.authenticators")
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(payload["reason"], "config_uninterpreted: security: no_console")
+        self.assertIn("App\\Security\\ApiTokenAuthenticator",
+                      {it["class"] for it in payload["items"]})
+        kinds = {it["kind"] for it in self._payload("no_console", "attack_surface")["items"]}
+        self.assertNotIn("error_handler", kinds)
+
+    def test_no_console_sanity_points_the_gap_at_the_security_config(self):
+        res = self._sanity("no_console")
+        gap = next(g for g in res.gaps if g["section_path"] == "recon_bags.stack.symfony.authenticators")
+        self.assertEqual(gap["kind"], "uninterpreted")
+        self.assertEqual(gap["files"], ["config/packages/security.yaml"])
+
+    def test_graphql_resolvers_and_probe(self):
+        for run in self.runs:
+            payload = self._payload(run, "recon_bags.stack.symfony.graphql_resolvers")
+            self.assertEqual(payload["status"], "ok")
+            self.assertEqual(payload["items"], [
+                {"file": "src/GraphQL/Resolver/AccountResolver.php", "rule": "webonyx_signature"},
+            ])
+            layer = self._payload(run, "recon_bags.stack.symfony.graphql_layer")
+            self.assertEqual(layer["source_files"], ["composer.json"])
+        res = self._sanity("console")
+        self.assertFalse(any(w.startswith("sanity[GraphQL resolvers]") for w in res.warnings))
 
 
 if __name__ == "__main__":

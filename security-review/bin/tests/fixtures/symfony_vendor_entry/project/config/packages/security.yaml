@@ -1,0 +1,30 @@
+security:
+    providers:
+        users_in_memory: { memory: null }
+
+    firewalls:
+        dev:
+            pattern: ^/(_(profiler|wdt)|css|images|js)/
+            security: false
+        api:
+            pattern: ^/api
+            stateless: true
+            custom_authenticators:
+                - App\Security\ApiTokenAuthenticator
+                - Acme\SecurityBundle\Security\ApiKeyAuthenticator
+        partner:
+            pattern: ^/partner
+            stateless: true
+            custom_authenticators:
+                - acme.partner_authenticator
+            access_token:
+                token_handler: App\Security\SignedTokenHandler
+        main:
+            lazy: true
+            access_token:
+                token_handler:
+                    oidc:
+                        claim: email
+
+    access_control:
+        - { path: ^/api, roles: ROLE_API }

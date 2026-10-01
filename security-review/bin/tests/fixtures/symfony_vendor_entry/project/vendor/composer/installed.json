@@ -1,0 +1,45 @@
+{
+    "packages": [
+        {
+            "name": "acme/health-bundle",
+            "type": "symfony-bundle",
+            "install-path": "../acme/health-bundle",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\HealthBundle\\": "src/"
+                }
+            }
+        },
+        {
+            "name": "acme/error-bundle",
+            "type": "symfony-bundle",
+            "install-path": "../acme/error-bundle",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\ErrorBundle\\": "src/"
+                }
+            }
+        },
+        {
+            "name": "acme/security-bundle",
+            "type": "symfony-bundle",
+            "install-path": "../acme/security-bundle",
+            "autoload": {
+                "classmap": [
+                    "src/"
+                ]
+            }
+        },
+        {
+            "name": "symfony/framework-bundle",
+            "type": "symfony-bundle",
+            "install-path": "../symfony/framework-bundle",
+            "autoload": {
+                "psr-4": {
+                    "Symfony\\Bundle\\FrameworkBundle\\": ""
+                }
+            }
+        }
+    ],
+    "dev": false
+}

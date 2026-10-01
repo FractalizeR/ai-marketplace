@@ -1,0 +1,15 @@
+{
+  "framework": {
+    "secret": "%env(APP_SECRET)%",
+    "error_controller": "Acme\\ErrorBundle\\Controller\\ErrorController::show",
+    "trusted_proxies": "%env(default::SYMFONY_TRUSTED_PROXIES)%",
+    "trusted_hosts": [
+      "%env(default::SYMFONY_TRUSTED_HOSTS)%"
+    ],
+    "trusted_headers": [
+      "x-forwarded-for",
+      "x-forwarded-port",
+      "x-forwarded-proto"
+    ]
+  }
+}

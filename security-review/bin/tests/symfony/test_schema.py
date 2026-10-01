@@ -1,7 +1,8 @@
-"""Wave 2-D (3.4.0) — schema declarations for new recon_bags keys.
+"""Schema declarations for recon_bags keys added after the initial set.
 
-Verifies that `routes_authz_matrix` and `sensitive_columns` are registered in
-`RECON_BAGS_SCHEMA` with the contracted item_keys. These checks are
+Verifies that `routes_authz_matrix`, `sensitive_columns`, `authenticators` and
+`graphql_resolvers` are registered in `RECON_BAGS_SCHEMA` with the contracted
+item_keys. These checks are
 deliberately structural (no PHP runtime needed) so the schema invariant is
 guarded even when the extractor isn't on PATH.
 """
@@ -52,6 +53,36 @@ class SensitiveColumnsSchema(unittest.TestCase):
         self.assertEqual(spec.item_keys, expected)
 
 
+class AuthenticatorsSchema(unittest.TestCase):
+    def test_item_keys_match_contract(self) -> None:
+        spec = recipe_symfony.RECON_BAGS_SCHEMA["stack"]["symfony"].get("authenticators")
+        self.assertIsNotNone(spec, "authenticators must be in RECON_BAGS_SCHEMA")
+        self.assertEqual(spec.shape, "list")
+        self.assertFalse(spec.required, "pre-5.3 CONTEXT.md has no authenticators bag")
+        self.assertEqual(spec.item_keys, frozenset({
+            "class", "file", "line", "firewalls", "origin", "package",
+        }))
+
+
+class GraphqlResolversSchema(unittest.TestCase):
+    def test_item_keys_match_contract(self) -> None:
+        spec = recipe_symfony.RECON_BAGS_SCHEMA["stack"]["symfony"].get("graphql_resolvers")
+        self.assertIsNotNone(spec, "graphql_resolvers must be in RECON_BAGS_SCHEMA")
+        self.assertEqual(spec.shape, "list")
+        self.assertFalse(spec.required, "pre-5.3 CONTEXT.md has no graphql_resolvers bag")
+        self.assertEqual(spec.item_keys, frozenset({"file", "rule"}))
+
+
+class SkeletonCarriesNewBags(unittest.TestCase):
+    def test_empty_skeleton_lists_both_new_bags(self) -> None:
+        result = recipe_symfony._empty_skeleton("no extractor")
+        bag = result.recon_bags["stack"]["symfony"]
+        for key in ("authenticators", "graphql_resolvers"):
+            self.assertIn(key, bag)
+            self.assertEqual(bag[key].status, "unknown")
+            self.assertIsNone(bag[key].source_files, f"{key} is a list section")
+
+
 class SanityProbesIncludeNewSections(unittest.TestCase):
     def test_routes_authz_probe_present(self) -> None:
         probes = recipe_symfony.sanity_probes()
@@ -76,6 +107,31 @@ class SanityProbesIncludeNewSections(unittest.TestCase):
         # reproduce the collector's column-name-scoped predicate.
         self.assertFalse(probe.coverage)
         self.assertIsNone(probe.content_filter)
+
+    def test_authenticators_probe_pinned_to_full_fqns(self) -> None:
+        import re
+        probe = next(p for p in recipe_symfony.sanity_probes() if p.label == "Authenticators")
+        self.assertEqual(probe.section_path, "recon_bags.stack.symfony.authenticators")
+        rx = re.compile(probe.content_filter)
+        for fqn in recipe_symfony.AUTHENTICATOR_SYMBOLS:
+            self.assertRegex(f"use {fqn};", rx)
+            self.assertRegex(f"class X extends \\{fqn} {{", rx)
+        # A short name, a foreign namespace or a longer symbol is not the universe.
+        self.assertNotRegex("use Acme\\Auth\\AuthenticatorInterface;", rx)
+        self.assertNotRegex("class X implements AuthenticatorInterface {", rx)
+        self.assertNotRegex(
+            "use Acme\\Symfony\\Component\\Security\\Http\\Authenticator\\AbstractAuthenticator;", rx,
+        )
+        self.assertNotRegex(
+            "use Symfony\\Component\\Security\\Http\\Authenticator\\Passport\\Passport;", rx,
+        )
+
+    def test_graphql_resolvers_probe_reuses_symbol_regex(self) -> None:
+        from recon.graphql_detect import GRAPHQL_SYMBOL_RE
+        probe = next(p for p in recipe_symfony.sanity_probes() if p.label == "GraphQL resolvers")
+        self.assertEqual(probe.section_path, "recon_bags.stack.symfony.graphql_resolvers")
+        self.assertEqual(probe.content_filter, GRAPHQL_SYMBOL_RE)
+        self.assertTrue(probe.coverage)
 
     def test_http_controllers_probe_unions_admin_kind(self) -> None:
         # HTTP-controllers probe must accept both http_route and
