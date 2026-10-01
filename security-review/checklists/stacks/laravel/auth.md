@@ -53,6 +53,8 @@
 - Login route without `throttle:5,1` or RateLimiter::for('login') → brute-force
 - Password reset endpoint without throttle → email flood / token brute
 - `throttle:60,1` globally — too high a limit for sensitive endpoints (login/2FA)
+- `RateLimiter::for(...)` keyed by a value the client can vary without changing the target (a device-id header, a random input field) or by `$request->ip()` alone behind an over-broad `TrustProxies` setting → spoofable key. Trusted: a key containing the attacked identifier, e.g. `->by($request->input('email').$request->ip())` (Breeze / Fortify style) or an OTP limiter keyed by phone / recipient
+- sink_kind `rate_limit_missing` for every item above (see `core/auth.md` → Throttling / rate limiting for counter and reset-budget defects)
 
 ## Multi-tenancy
 

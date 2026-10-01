@@ -8,7 +8,8 @@
 
 - `pii_in_logs` — logging PII / tokens / passwords in plaintext
 - `stacktrace_exposed` — stacktrace / debug disclosure in response
-- `hardcoded_secret` — cross-reference to `crypto.md` / `auth.md`
+- `sensitive_field_unmasked` — a response, export or admin UI returns a sensitive field that the application masks or gates on another path
+- `hardcoded_secret` — cross-reference to `crypto.md` (owner of the class)
 - `missing_authz` — a legitimate feature (export, backup, preview link) reachable without the same authorization check as its normal read path (cross-ref `auth.md`)
 - `idor_lookup` — a legitimate feature (search, filter, sort, export) used as an oracle for records the caller cannot directly access (cross-ref `auth.md`)
 
@@ -32,33 +33,26 @@
 ## PII handling (152-FZ / GDPR)
 
 - Storing passport data, INN, SNILS in plaintext columns instead of encrypted ones
-- Biometric data without explicit consent
-- Missing audit log of PII access (who and when read it)
-- PII in URLs (`/user/vladimir.ivanov@example.com/profile`) — ends up in logs, referer, browser history
-- PII in GET parameters (must be POST-only)
-- Missing data retention policy: old data stored without a term
+- PII in URLs (`/user/jane.doe@example.test/profile`) or in GET parameters — ends up in logs, referer, browser history
 
 ## API response leaks
 
 - Serialization without selective field whitelist → the entire object with internal fields goes to the client
 - `email`, `phone`, `hashedPassword`, `lastLoginIp` returned to clients that do not need them
 - Relationships are serialized in full (`user -> orders -> transactions`) — excessive disclosure
-- Error response with `$exception->getMessage()` in production — leaks internal details (DB name, file path)
 - `__debugInfo()` implementations rendered into API response
+- **Inconsistent gate across read paths:** list every path that returns the same sensitive entity — single read (`GET /api/v1/<resource>/{id}`), list, search, status-by-id, PDF/XLSX export, notification payload, GraphQL field. If one path calls the masking / consent / access-decision service (`<Masker>::mask()`, `<AccessGate>::check()`) and another builds its output from the raw entity, the unguarded path is the finding. Export and PDF generators that read the entity directly are the usual offenders. sink_kind `sensitive_field_unmasked`.
+- **Directory-style queries over-return:** "list colleagues / users / participants" endpoints return privileged or technical accounts, internal callback URLs or raw payload columns that the UI never shows.
+- **Gate that never fires:** the consent / access check is called but its result is ignored, or it is evaluated for the caller instead of the data subject.
 
-## Stacktrace / debug info
+## Error responses / stacktrace / debug info
 
-- Custom error handler returning `$exception->getTraceAsString()` in the body
-- PHP `display_errors=On` in production
+- Error handler / exception listener / error controller that puts `$e->getMessage()`, `getTraceAsString()`, a serialized exception object, file paths or SQL into the response body when debug is off
+- Masking keyed by HTTP status (`if ($status >= 500) { mask }`) instead of by exception type — a `4xx` built from an internal exception (DB constraint violation, HTTP-client error carrying an internal URL or credentials) passes through verbatim
+- Gateway / BFF error handler that copies a downstream service's error body or headers into its own response
+- PHP `display_errors=On` in production config committed to the repository
 - Uncaught exception in a JSON API → leak via default framework handler if no exception listener is registered
-
-## Source code exposure
-
-- `.git/` directory deployed to a web-accessible location
-- `.env`, `.env.local` readable via the web (incorrect Nginx/Apache configuration)
-- `composer.json` / `package.json` accessible — leak of dependencies (version info + CVE lookup)
-- Backup files: `config.php.bak`, `config.old` in web root
-- Source maps (`*.js.map`) in production — leak full original JS source
+- Source maps (`*.js.map`) shipped in a production build directory — leak full original JS source
 
 ## API enumeration
 
@@ -76,6 +70,7 @@ A legitimate export/backup/report feature is a data-access path like any other �
 - Snapshot/backup download endpoint returns the full backup archive to any authenticated user, not only to an operator role.
 - Export includes soft-deleted or draft records that the normal listing endpoint filters out.
 - Export includes fields the normal serializer strips (internal notes, prior revision history, another user's contact details) because the export code path builds its output independently of the API serializer (cross-ref "API response leaks" above).
+- Export / report / notification job sends the generated file to a fixed address literal (`'<team>@example.test'`, a constant or a config default) instead of the requester or a recipient checked against the requester's tenant — every export leaves to that mailbox. Report when the file carries data that recipient is not authorized for (other tenants' rows, an external domain); sink_kind `missing_authz`.
 
 ## Search, filter, and sort as oracle
 
@@ -98,16 +93,8 @@ A search/filter/sort endpoint enforces the same access-scoping as the resource i
 - `TODO`/`FIXME`/`HACK`/`XXX` comments that reference a missing or bypassed security control (e.g. `// TODO: add auth check here`, `// FIXME: validate this input`).
 - Seed/fixture/test credentials (`seed_admin@example.test` / `password123`) that are also valid against the production database because the seeding script runs unconditionally on every environment.
 - `.env`, `.env.local`, `credentials.json`, `*.pem`, `*.key` committed to the repository (cross-ref `hardcoded_secret` in `crypto.md`).
-- Lockfile absent or dependencies unpinned (`composer.json` without `composer.lock`, floating `^`/`~` ranges with no lockfile committed) — the deployed version is not reproducible from source, and known-CVE versions can be pulled silently.
 - Secrets present only in git history: a value was committed and later removed in a subsequent commit, but the blob is still reachable via `git log -p` / `git show <old-commit>` — removal from the working tree is not revocation.
 - A security fix visible as reverted, commented-out, or superseded by a later commit that reintroduces the original unsafe behavior (e.g. an `#[IsGranted]` / permission check added then removed in a follow-up commit without a documented reason).
-
-## Response headers
-
-- `Server: Apache/2.4.41 (Ubuntu)` — leak server version (CVE targeting)
-- `X-Powered-By: PHP/7.4.3` — leak PHP version
-- `Via:` headers revealing internal proxies
-- `X-AspNet-Version`, etc
 
 ## Session cookies
 

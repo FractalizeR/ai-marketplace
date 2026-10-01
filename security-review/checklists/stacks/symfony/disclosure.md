@@ -7,8 +7,14 @@
 ## Symfony WDT / Profiler / Debug
 
 - Symfony in production with `APP_DEBUG=1` → full Web Debug Toolbar and Profiler are accessible (routes `/_profiler`, `/_wdt/*`)
-- `framework.web_link.enabled: true` on prod
-- `render()` with `_debug_bar` / WebProfilerBundle included in the production composer install
+- WebProfilerBundle registered for all environments in `config/bundles.php` (`['all' => true]` instead of `dev`/`test`), or its routes imported without a `when@dev` guard
+
+## Error responses in production
+
+- `framework.error_controller` points to a controller (the project's own or one from a shared package under `vendor/`) that serializes the exception — `FlattenException::getMessage()` / `getTrace()` / `getAsString()`, `$e->getPrevious()` chain — into the JSON body; check what it returns when `kernel.debug` is false.
+- `kernel.exception` listener / `ExceptionEvent` subscriber that builds the response from `$event->getThrowable()->getMessage()` for every exception type, not only for the project's own client-facing exceptions.
+- Masking keyed by status code rather than by exception class (see `core/disclosure.md` → Error responses); `HttpException` subclasses created from a caught internal exception (`new BadRequestHttpException($e->getMessage(), $e)`) leak the internal message only where a custom listener / normalizer (or a library such as API Platform) puts 4xx exception messages into the body — the stock `ProblemNormalizer` without debug returns the status text.
+- A custom `ProblemNormalizer` / error normalizer that adds `trace`, `class` or `previous` regardless of debug mode.
 
 ## API response leaks (Symfony Serializer)
 

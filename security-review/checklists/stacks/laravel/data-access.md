@@ -75,7 +75,7 @@
 ## GraphQL data exposure (`nuwave/lighthouse`, `rebing/graphql-laravel`)
 
 - **Query depth/complexity without a limit** — `lighthouse.security.max_query_depth=null` or `max_query_complexity=null` → attacker sends a deeply nested query (`a { b { c { d { ... } } } }`) → DoS via resolver expansion and/or N+1 at every level.
-- **Alias batching** — one HTTP request with N aliases of one mutation → N resolver executions → bypass of rate limit (limit counts HTTP requests, not operations). Example: `mutation { a: login(email:"e1") { token } b: login(email:"e2") { token } ... }`.
+- **Alias batching** — one HTTP request with N aliases of one mutation → N resolver executions → bypass of rate limit (limit counts HTTP requests, not operations). Example: `mutation { a: login(email:"e1") { token } b: login(email:"e2") { token } ... }`. On login / OTP / notification mutations this is `rate_limit_missing`.
 - **Persisted-queries-only bypass via client-side query manipulation** — server checks the hash, but `extensions.persistedQuery.sha256Hash` matches the hash of another query with the same text → collision / hash spoofing. Also: if `persisted_queries` mode accepts an unknown hash and stores it → attacker injects their query.
 - **Lighthouse `@paginate` without `maxCount`** — `users { paginate(first: 999999) }` → dump of the entire table.
 - **Rebing `pagination` without `max_per_page`** — same.

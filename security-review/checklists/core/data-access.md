@@ -10,6 +10,10 @@
 - `native_sql_concat` — concatenation in native SQL / driver-level execution
 - `mass_assignment` — unprotected setters / accepting arbitrary fields during denormalization
 
+## Confidence floor rules
+
+- **Request-derived identifier** (field name, sort key, filter key, direction, table/column name) concatenated or interpolated into a query **without a forced allow-list anywhere on the path** from the request to the query → **confidence ≥ 8** for `dql_concat` (ORM query language / query builder) or `native_sql_concat` (DBAL / PDO / raw SQL).
+
 ## Native SQL / Connection-level execution
 
 - Driver-level execute like `$conn->executeQuery("SELECT ... WHERE id = " . $id)` without parameters
@@ -19,7 +23,16 @@
   - `array_agg()`, `string_agg()` with user input without escape
   - `jsonb_set()`, `jsonb_insert()` with a controlled `path` argument
   - `COPY FROM STDIN` with user-controlled data
-- Dynamic table/column names: if user input lands in SQL as an identifier (not a value), parameters do not help — a whitelist is required
+
+## Identifier injection (sort / filter / column names)
+
+Parameters bind values, never identifiers. A field name, sort key or filter key from the request that reaches the query as an identifier is injectable unless an allow-list is **forced** somewhere on the path:
+
+- Direct form: `->orderBy('e.' . $request->get('sort'))`, `"ORDER BY $column $dir"`.
+- Through a DTO or map: `sort[field]=dir` / `filters[<key>]=<value>` deserialized into `array<string, mixed>` and iterated into the query — `foreach ($filters as $field => $value) { $qb->andWhere("LOWER(e.$field) LIKE :v") }`, `->addOrderBy("e.$key", $dir)`, `sprintf('e.%s = :v', $field)`. The values are bound, the keys are not.
+- Sort direction taken verbatim (`$dir` not reduced to `ASC|DESC`).
+- **Counts as a forced allow-list** (any one on the path is enough): a backed enum the value is converted into (`<SortField>::from($input)`), a validation constraint (`Choice`, a regex limited to known names) that is actually executed before use (e.g. `#[MapRequestPayload]` / `#[MapQueryString]` with constraints, or an explicit `validate()` whose violations stop the request), or a lookup map in the repository (`self::SORTABLE[$key] ?? throw`). **Does not count:** a constraint declared on a DTO that is never validated, a `str_replace` / quote-stripping filter, an allow-list checked only on the client.
+- Dynamic table names (multi-tenant table prefixes, `"SELECT * FROM {$type}_items"`) follow the same rule.
 
 ## Mass assignment / unsafe setters (generic)
 

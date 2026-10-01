@@ -17,3 +17,4 @@ Forms are generated from `configureFields()`. **Recipe-driven recall:** the work
 - **`AssociationField` without query-filter**: dropdown of related entity shows objects of all tenants. Needs `->setQueryBuilder(fn($qb) => $qb->andWhere(...))`.
 - **Actions without `createEntityActions` / voter**: `delete`/`edit`/`impersonate` accessible to all admins regardless of resource owner.
 - **Batch actions**: bulk operations without per-entity authz check — break IDOR protection, even if single-action enforces it.
+- **Custom actions without CSRF**: `Action::new('<name>')->linkToCrudAction('<method>')` / `linkToRoute(...)` actions render as plain links (GET) — a custom action method that mutates state (approve, delete, impersonate, resend) and does not verify a CSRF token (`isCsrfTokenValid()`) is triggerable cross-site against a logged-in admin (a top-level GET navigation also passes `SameSite=Lax` cookies). sink_kind `csrf_missing`.

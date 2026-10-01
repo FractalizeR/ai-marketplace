@@ -10,6 +10,7 @@
 - `redirect_open` — open redirect via user input
 - `path_traversal` — file ops with an unchecked path
 - `file_include_dynamic` — `include`/`require` with a user-controlled path (cross-ref `injection.md`)
+- `mime_sniff_unprotected` / `unsafe_html_render` — active content served from uploads (see "Download endpoints"; cross-ref `security-headers.md`)
 
 ## Confidence floor rules
 
@@ -19,6 +20,7 @@
 - **`ssrf` cap — path-only control**: when only the URL **path** is attacker-controlled (host/scheme hardcoded in code), real SSRF is not possible → max confidence 5. Exception (cap does NOT engage): a hardcoded host that itself fronts internal admin APIs / cloud metadata / `/_profiler` / unix-socket gateways, where the user-controlled path crosses into a new internal surface — that *is* SSRF (see "Do NOT automatically exclude" in `agents/security.md`).
   - **Cap engages on** (capped to ≤5, dropped under the ≥8 gate): `$client->get("https://api.example.com/users/" . $userId)`, `file_get_contents("https://internal-api/items/{$id}")` — host fully hardcoded, path is the only user-controlled segment and does not cross into a sensitive internal surface.
   - **Cap does NOT engage on** (still reported as `ssrf`): `$client->get($_GET['url'])`, `curl_init($request->input('endpoint'))` where the attacker controls scheme+host; or `$client->get("http://169.254.169.254/" . $userPath)` / `$client->get("http://localhost/_profiler/" . $token)` where the hardcoded host already fronts a sensitive internal surface.
+  - **Cap does NOT engage on** (still reported as `ssrf`) **internal-service path injection**: the host is an internal service the application calls with its own service credentials (gateway → backend, BFF → API), and a request value is interpolated into the path without encoding or format validation (`str_replace('{id}', $arg, '/api/v1/<resource>/{id}')`, `sprintf('/internal/%s', $input)`) — `/`, `..`, `?`, `#` reach other internal endpoints under the application's identity. Safe: the id validated by format (UUID / integer), or every segment passed through `rawurlencode()` **and** `.` / `..` segments rejected (`rawurlencode('..')` stays `..`).
 
 ## SSRF via HTTP Client
 
@@ -35,7 +37,10 @@
 
 - User-configurable webhook URL without a whitelist → SSRF to internal services
 - OAuth callback URL not validated against registered redirects
-- Image/PDF generators (wkhtmltopdf, Puppeteer) that accept a user URL — SSRF + potentially RCE via the browser
+- **HTML→PDF / screenshot renderers** (headless Chrome via a PHP wrapper, wkhtmltopdf, Puppeteer sidecar):
+  - navigation to a user- or DB-supplied URL, or rendering of user HTML that loads sub-resources, without re-validating the target at navigation time and on every redirect; `file://` and private ranges not blocked → `ssrf`. wkhtmltopdf ≥ 0.12.6 blocks local files by default — look for the opt-in (`--enable-local-file-access`, KnpSnappy option `'enable-local-file-access' => true`, `--allow <path>`); older versions read local files unless `--disable-local-file-access` is passed;
+  - credentials attached at page level (extra HTTP headers / cookies set for the whole page instead of per request with request interception) — the session or service token is sent to every third-party origin the document references → `ssrf` (token delivered to an attacker-chosen origin);
+  - browser launched with `--no-sandbox` / `no_sandbox: true` inside the application container: a renderer exploit runs with the app's privileges and network. On its own this is a `hardening` observation; report it as a finding only together with a traced path that feeds attacker content to the renderer.
 - Notification/alert destination URL (e.g. a user-configurable "send a copy to this URL" or integration-callback field, distinct from a signed payment webhook) is fetched by a background dispatcher without the same host/scheme allowlist applied to interactive HTTP-client calls — the notification code path is often a separate module from the main HTTP client and gets the SSRF hardening applied inconsistently.
 - The notification/webhook URL is validated once when the user saves it, but the dispatcher re-fetches and re-resolves the URL on every send — same TOCTOU/DNS-rebinding window as "SSRF via HTTP Client" above, except the attacker-controlled trigger is an async job rather than a synchronous request.
 - Redirect-following is enabled by default on the notification HTTP client — a validated external URL can 302-redirect the dispatcher into an internal address at send time.
@@ -46,6 +51,7 @@
 - Redirect response with a user URL after login / action — phishing vector
 - Protocol-relative URLs `//evil.com` — bypass a naive `startswith('/')` check
 - URL without scheme validation (`javascript:...`, `data:...`)
+- `Referer` header (or a stored "return URL" saved from a request) used as the redirect target without the same host check
 
 ## File operations — path traversal
 
@@ -69,15 +75,14 @@
 
 ## File inclusion
 
-- `include($userPath . '.php')` — LFI, see `injection.md`
-- Template loaders with a user-controlled path
-- Local PHAR files with metadata — `file_exists()` on a phar URL triggers unserialize of metadata
+`include`/`require` / template loaders with a user-controlled path and `phar://` metadata deserialization: see `injection.md` → File include (owner).
 
 ## Download endpoints
 
 - `/download?file=...` without authz (see also `auth.md` IDOR)
 - `Content-Disposition` with a user-controlled filename — possibility to inject CRLF / path traversal into the header
-- MIME sniffing prevention: missing `X-Content-Type-Options: nosniff`
+- **Active content served from uploads:** a download / preview response takes `Content-Type` from a DB column, the original upload or the client (`new Response($body, 200, ['Content-Type' => $file->getMimeType()])`, `$file->getClientMimeType()`) and serves it `inline` (or lets the client toggle `inline` with a query flag) — an uploaded SVG / HTML / XHTML / XML executes script on the application origin. PDFs served inline are a lesser case: their JavaScript runs inside the viewer, not on the application origin — the risk is form-submit / link actions and phishing content under the application's domain. Safe: a server-side whitelist of inline types, `attachment` for everything else, and `X-Content-Type-Options: nosniff`. sink_kind `mime_sniff_unprotected` when type control / nosniff is the missing defense; `unsafe_html_render` when stored script execution is traced.
+- Upload validation by size only or by extension only, combined with storage under `public/` or a same-origin serving route.
 
 ## Export / CSV injection
 

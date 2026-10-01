@@ -7,9 +7,9 @@
 - `csp_missing` — no Content-Security-Policy header on an HTML-rendering response
 - `csp_unsafe_inline` — CSP present but weakened by `unsafe-inline` / `unsafe-eval` / wildcards / static nonce / report-only-without-enforce
 - `clickjacking_unprotected` — neither `frame-ancestors` (CSP) nor `X-Frame-Options: DENY/SAMEORIGIN` set on a sensitive page
-- `hsts_missing` — no `Strict-Transport-Security` on an HTTPS endpoint (or too short `max-age` / missing `includeSubDomains` on multi-domain setup)
+- `hsts_missing` — no `Strict-Transport-Security` on an HTTPS endpoint the application itself sets headers for, or `max-age=0`
 - `mime_sniff_unprotected` — no `X-Content-Type-Options: nosniff`
-- Cross-reference: `core/disclosure.md` covers `Server:` / `X-Powered-By:` / cookie flags (over-disclosing headers). This file covers *missing* defensive headers. When CSP gaps amplify XSS, the underlying sink remains `unsafe_html_render` (see `core/frontend-js.md`); CSP-missing is the defense-in-depth amplifier, dedupe handles via `[CROSS_SINK_MERGE]`.
+- Cross-reference: `core/disclosure.md` covers cookie flags. This file covers *missing* defensive headers. When CSP gaps amplify XSS, the underlying sink remains `unsafe_html_render` (see `core/frontend-js.md`); CSP-missing is the defense-in-depth amplifier, dedupe handles via `[CROSS_SINK_MERGE]`.
 
 ## Confidence floor rules
 
@@ -44,34 +44,15 @@
 
 ## MIME sniffing
 
-- Missing `X-Content-Type-Options: nosniff` on file-download / user-upload endpoints — browser may sniff content and render an attacker-controlled `.txt` as HTML/JS
-- `Content-Type: text/html` returned for a user-uploaded `.svg` without `nosniff` — SVG can carry inline `<script>` → stored XSS
+- Missing `X-Content-Type-Options: nosniff` on file-download / user-upload endpoints — browser may sniff content and render an attacker-controlled `.txt` as HTML/JS. The full pattern (type taken from the upload, `inline` disposition, SVG/HTML/PDF): `ssrf-fileops.md` → Download endpoints.
 
 ## HSTS (Strict-Transport-Security)
 
-- No `Strict-Transport-Security` header on HTTPS endpoints — first-visit MITM downgrade possible (no protection until first successful HTTPS response with HSTS)
-- `Strict-Transport-Security: max-age=<N>` with `N < 31536000` (1 year, the HSTS preload-list minimum) — short window allows downgrade after expiry; common values 86400 (1 day) / 604800 (1 week) are too short for production. OWASP recommends 63072000 (2 years) for preload submissions.
-- Missing `includeSubDomains` while the application serves on `*.example.com` (auth subdomain, admin subdomain) — attacker pivots through unprotected subdomain
-- Missing `preload` directive + not on the HSTS preload list — first-ever visit still vulnerable to SSL strip
-- HSTS set on HTTP responses (instead of HTTPS-only) — header is ignored over HTTP by spec; sign of misconfigured middleware
-- HSTS `max-age=0` left from a debugging session — disables HSTS for the cached duration
+HSTS is usually set by the TLS terminator outside the repository; report only when the application or a committed web-server config sets security headers itself.
+
+- No `Strict-Transport-Security` on HTTPS responses produced by that layer
+- `max-age=0` (see the floor above)
 
 ## Referrer-Policy
 
-- Header absent → browser default is `strict-origin-when-cross-origin` (modern) or `no-referrer-when-downgrade` (legacy) — full path + query leaks in `Referer` to cross-origin links
-- `Referrer-Policy: unsafe-url` — forces full URL leakage, never appropriate on authenticated pages
-- Path/query carries tokens, password-reset hashes, session identifiers — even with the modern default, internal redirects (HTTPS→HTTPS, different origin) still leak path+query to third-party analytics
-
-## Permissions-Policy (formerly Feature-Policy)
-
-- Header absent on authenticated pages → camera/microphone/geolocation/payment APIs available to any iframe embedding the surface and any third-party script. Severity scales with whether the page is iframeable (combine with missing `frame-ancestors`).
-- `Permissions-Policy: <feature>=*` — explicit wildcard equivalent to no policy
-- `Feature-Policy:` header alone (legacy) — modern browsers honor `Permissions-Policy`; legacy header ignored. Sign of stale config
-- Authenticated page embedded as an iframe by a third party + missing `Permissions-Policy` → the embedding origin gains access to the user's camera/mic through the embedded UI
-
-## COOP / COEP / CORP
-
-- Missing `Cross-Origin-Opener-Policy: same-origin` on pages that open popups (OAuth flow, admin actions) — `window.opener` leak from popup chains (XS-Leaks); attacker page opened via `window.open` retains a reference back to the parent
-- Missing `Cross-Origin-Embedder-Policy: require-corp` on pages that use `SharedArrayBuffer` / high-resolution timers → Spectre-class side channels exploitable
-- Missing `Cross-Origin-Resource-Policy: same-origin` on sensitive JSON endpoints — endpoint embeddable as `<script>` from a third-party origin (XS-Search / XS-Leaks)
-- `Cross-Origin-Resource-Policy: cross-origin` on private endpoints (`/api/me`, `/api/profile`) — should be `same-origin` / `same-site`
+- Path or query of authenticated pages carries tokens, password-reset hashes or session identifiers, and the page sets `Referrer-Policy: unsafe-url` / `no-referrer-when-downgrade` — the full URL leaks in `Referer` to every third-party resource and link (with the modern browser default `strict-origin-when-cross-origin` only the origin leaks cross-origin; the token in the URL still leaks to access logs and browser history)

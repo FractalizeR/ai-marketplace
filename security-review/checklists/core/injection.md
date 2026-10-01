@@ -31,11 +31,11 @@
 - Eloquent `User::where('email', $email)`, `Model::where(['col' => $val])` with scalar values — auto-parameterized. Flag only `whereRaw('email = "' . $email . '"')`, `selectRaw($userInput)`, `orderByRaw($userInput)`, `DB::raw($userInput)`, `DB::statement($userInput)` — i.e., the `Raw` family with user input.
 - PDO with prepared statements and bound params: `$stmt = $pdo->prepare("SELECT * FROM users WHERE id = ?"); $stmt->execute([$id])` — safe. Flag only when the SQL string itself is built by concatenation (`$pdo->prepare("... WHERE id = $id")`), regardless of subsequent `execute()` call shape.
 - Symfony `QueryBuilder::setParameter('id', $id)` paired with `:id` placeholders — parameterized. Flag only `->where("u.id = $id")` direct concatenation.
-- Mongo PHP driver `$collection->find(['email' => (string)$email])` with explicit `(string)` cast — the cast neutralizes the array-as-operator attack vector that the `nosql_injection` floor targets. Note: PHP emits `E_WARNING` on array→string cast and the query silently matches no documents. The safer recipe is explicit guard `if (!is_string($email)) { throw ...; }` or DTO-level type enforcement. The cast pattern is recognized as a **defense**, not a recommended **style**.
+- Mongo PHP driver `$collection->find(['email' => (string)$email])` with an explicit `(string)` cast (or an `is_string()` guard / typed DTO) — neutralizes the array-as-operator vector of the `nosql_injection` floor.
 
 ## Command injection
 
-- `exec()`, `shell_exec()`, `system()`, `passthru()`, `popen()`, `` ` ` `` (backticks) with user input without `escapeshellarg`/`escapeshellcmd`
+- `exec()`, `shell_exec()`, `system()`, `passthru()`, `popen()`, `` ` ` `` (backticks) with user input without `escapeshellarg` (`escapeshellcmd` on a whole command line still allows argument injection), or through a home-made `escape*()` helper instead of `escapeshellarg` / array-form `Process`
 - Process abstraction with shell-string mode (e.g. `Process::fromShellCommandline($str)`) with user input — dangerous. The array-arguments version is safe
 - `proc_open()` with a user-controlled cmd
 - Parameters that reach the shell via environment variables if the application uses them in shell-exec
@@ -43,22 +43,18 @@
 ## Code injection / dynamic execution
 
 - `eval()` with user input — RCE
-- `assert($user_string)` — legacy RCE (in older PHP versions)
-- `create_function()` (removed in 8.0, but legacy)
-- `preg_replace()` with the `/e` modifier — RCE (up to 7.0)
+- Legacy code (PHP < 8): string `assert($code)` and `create_function()` evaluate code (both removed in 8.0); `preg_replace()` with the `/e` modifier (removed in 7.0)
 - Dynamic execution:
   - `$$variable` — variable variables with user-controlled name
   - `$object->$method()` — dynamic method call
   - `call_user_func($fn, ...)`, `call_user_func_array($fn, ...)` with user-controlled `$fn`
   - `ReflectionClass::newInstanceArgs()` with user input
 
-## File include / path traversal
+## File include
 
-- `include($_GET['page'] . '.php')`, `require($path)` with a user-controlled path — LFI/RFI
-- `file_get_contents()`, `fopen()`, `readfile()` with a user-controlled path without `realpath()` and a whitelist
-- `basename()` is insufficient: it does not protect against `../../../etc/passwd` (basename returns only the last segment)
-- Bypassing `open_basedir` via symbolic links and URL wrappers (`php://`, `phar://`)
-- Sanitization only against `..` without accounting for absolute paths (`/etc/passwd`), URL wrappers
+- `include($_GET['page'] . '.php')`, `require($path)` with a user-controlled path — LFI/RFI; URL wrappers (`php://filter`, `data://`, `phar://`) and absolute paths defeat a `..`-only filter
+- Template loaders with a user-controlled path; `file_exists()` / `is_file()` on a user-controlled `phar://` path triggers metadata deserialization (PHP < 8.0)
+- Path traversal in file reads / writes / downloads: see `ssrf-fileops.md` → File operations (owner)
 
 ## SSTI (Server-Side Template Injection) — see also
 
@@ -66,36 +62,25 @@ Anti-patterns for template engines live in `output-render.md` (core) and framewo
 
 ## XXE
 
-- `simplexml_load_string($data)` without `LIBXML_NOENT = false` and without `libxml_disable_entity_loader(true)`
-- `DOMDocument::loadXML()` without `LIBXML_NONET` / `LIBXML_NOENT = false`
-- `XMLReader::xml()` with user input when external entities are not disabled
-- SOAP client with user-controlled WSDL
-- SAML responses, XML-RPC without protection against entity expansion
+Rare but severe (SAML / SOAP / XLSX-DOCX import / XML-RPC). On PHP ≥ 8.0 with libxml ≥ 2.9 external entities are not loaded by default — the bug is an explicit opt-in:
+
+- `simplexml_load_string()` / `DOMDocument::loadXML()` / `XMLReader` on user input with an entity opt-in: `LIBXML_NOENT` / `LIBXML_DTDLOAD` flags, `$dom->substituteEntities = true`, `XMLReader::setParserProperty(XMLReader::SUBST_ENTITIES, true)` (or `LOADDTD`), a permissive `libxml_set_external_entity_loader()` callback (any PHP version), or `libxml_disable_entity_loader(false)` on PHP < 8.0
+- Entity-expansion DoS (billion laughs) on modern libxml needs `LIBXML_PARSEHUGE` passed; SOAP client with a user-controlled WSDL
 
 ## LDAP injection
 
-- LDAP filter built via string concatenation: `(&(uid=$user)(...))` — unescaped `$user`. Sink_kind: `ldap_injection`.
-- `ldap_escape($x)` with no flag argument — escapes EVERY character to hex, which LDAP servers correctly resolve back to literals. Wasteful but **not** itself a vulnerability. The real bug is direct concatenation with NO `ldap_escape()` call, OR `ldap_escape($x, $ignore, LDAP_ESCAPE_DN)` used in a filter context (or vice versa).
-- Distinguished Name (DN) injection — user input embedded in a DN without the `LDAP_ESCAPE_DN` flag; DN-component metacharacters (`,`, `=`, `+`, `<`, `>`, `;`) bypass scoping
-- Attribute injection — user input chosen as the attribute *name* (vs value) without a whitelist; allows querying any attribute including operational ones (`userPassword`, `pwdReset`)
-- Authentication bind with user-controlled DN/password without prior filter-only search → null-bind / anonymous-bind elevation
+- Filter or DN built by concatenation without `ldap_escape()`, or with the wrong flag for the context (`LDAP_ESCAPE_FILTER` for filter values, `LDAP_ESCAPE_DN` for DN components). `ldap_escape($x)` with no flag escapes everything — not a bug.
+- User input chosen as the attribute *name*; bind with a user-controlled DN or an empty password (anonymous-bind success treated as authentication).
 
 ## XPath injection
 
-- `xpath()` / `DOMXPath::query()` / `SimpleXMLElement->xpath()` with concatenated user input — XPath evaluation injection. Sink_kind: `xpath_injection`.
-- Boolean-based blind XPath: response differs on truthy vs falsy injected predicate (`' or '1'='1`) → enumeration of node values
-- **XPath 2.0 `doc()`** — Only engines that implement XPath 2.0 (SAXON, .NET via Saxon.NET, eXist-db). **Does NOT apply** to PHP `DOMXPath` / `SimpleXMLElement->xpath()` — both are XPath 1.0 and `doc()` is unavailable. The XPath-1.0 analogue is the XSLT `document()` function exposed by some XSLT 1.0 processors when an XSLT engine wraps the XPath evaluator.
-- XPath result reflected verbatim into HTML/JSON without escape → secondary XSS
+- `DOMXPath::query()` / `evaluate()` / `SimpleXMLElement::xpath()` with concatenated user input (`' or '1'='1` predicates → node enumeration). Sink_kind: `xpath_injection`.
 
 ## NoSQL injection
 
-- MongoDB operator injection: `db.users.find({user: $_GET['u']})` where `$_GET['u']` is an array → query operator (`$ne: null`, `$gt: ''`, `$regex: '.*'`) bypasses an equality condition. Sink_kind: `nosql_injection`.
-- `$where` clause injection: `{$where: function() { return this.user == "$user" }}` with concatenated input → JavaScript injection inside the Mongo `$where` evaluator (RCE within the JS sandbox). Applies to deployments where server-side JS is enabled (`security.javascriptEnabled: true`); disabled by default since Mongo 4.4 and not present in many modern clusters.
-- Aggregation pipeline injection — user-controlled `$lookup` / `$match` / `$graphLookup` stage allows reading other collections or constructing graph traversals against the schema
-- Redis `EVAL` Lua script with concatenated input — script injection inside the Lua interpreter, can read/write any key visible to Redis
-- Couchbase N1QL string concatenation (`SELECT * FROM bucket WHERE name = "' + name + '"`) — analogous to classic SQL injection but on JSON queries; bind parameters are the safe form
-- ElasticSearch query DSL injection — user-controlled `_source` filter (exfiltrates excluded fields), or full request-body relay
-- `script` field with a Painless script — DSL-level data exfiltration / side-channel computation / search-time DoS. RCE primitive only on legacy Groovy (deprecated, off by default since ES 5) or ES with a known scripting CVE.
+- MongoDB: array input becomes an operator (`?password[$ne]=` → `['$ne' => '']`, see floor); `$where` / `$function` with concatenated JavaScript; user-controlled aggregation stages (`$lookup`, `$graphLookup`, `$match` from the request).
+- Redis `EVAL` with a concatenated Lua script; Couchbase N1QL string concatenation (bind parameters are the safe form).
+- ElasticSearch: request body or `_source` / `script` (Painless) relayed from the client — reads excluded fields, search-time DoS.
 
 ## Second-order injection (stored safely, used dangerously)
 

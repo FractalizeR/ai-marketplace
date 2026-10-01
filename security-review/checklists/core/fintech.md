@@ -16,8 +16,6 @@
 
 ## Concurrency / race conditions
 
-The qualified floor above already covers non-monetary state (invite/promo redemption, last-seat inventory, signup uniqueness) when it co-occurs with money handling in this file's scope. `business-logic.md` restates the same qualification as a project-agnostic, always-in-scope checklist (it rides W2, not the fintech-gated W6) for targets where no fintech markers were detected at all.
-
 - Double debit / double card charge: processing without a transactional lock
 - Multiple use of a promo code / discount via parallel requests
 - Check-then-act on balance: `if (balance >= amount) { balance -= amount }` without transaction + row lock
@@ -61,11 +59,8 @@ The qualified floor above already covers non-monetary state (invite/promo redemp
 
 ## Ledger invariants
 
-- `debit + credit != 0` (double-entry bookkeeping violated)
-- Missing audit trail for balance mutations
-- Reconciliation does not check sum(transactions) == current_balance
-- Soft-delete is not accounted for in balance calculation → a deleted transaction can be restored and break the balance
-- Rollback on a partial transaction leaves inconsistent state
+- Balance mutated without the matching ledger entry in the same DB transaction (or a double-entry pair written in two transactions) — a failure between them leaves money created or lost
+- Soft-deleted / restorable transactions not accounted for in the balance calculation → restoring a deleted transaction breaks the balance
 
 ## Payment gateway integration
 
@@ -76,9 +71,8 @@ The qualified floor above already covers non-monetary state (invite/promo redemp
 
 ## FX / currency conversion
 
-- Currency rate taken from API at display time but used at debit time minutes later → arbitrage window
-- Amount stored in one currency but rate stored as `float` → precision loss on reverse conversion
-- Source of truth for FX rate not fixed (provider changes, rate jitters)
+- Rate quoted at display time (or sent by the client) but applied at debit time without re-reading or locking the quote → arbitrage window
+- Rate stored or multiplied as `float` → precision loss on conversion and reverse conversion
 
 ## Async financial operations (queue/message handlers)
 

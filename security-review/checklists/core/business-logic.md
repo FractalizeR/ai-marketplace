@@ -9,11 +9,11 @@ Standard scanners cannot find these — they are logic errors, not syntax patter
 ## Recommended sink_kinds
 
 - `race_condition` — concurrent operations that produce an invalid state (cross-ref `fintech.md`, which layers a money-domain floor and a read-side cap on top of the generic qualification below)
-- `type_juggling` — loose comparison / implicit type coercion that flips a state-machine or workflow decision (cross-ref `crypto.md` for the security-value-comparison case)
+- `type_juggling` — loose comparison / implicit type coercion that flips a state-machine or workflow decision (a secret compared in non-constant time is `timing_unsafe_compare`, see `crypto.md`)
 
 ## Confidence floor rules
 
-- **`race_condition` qualified floor — concrete state mutation**: **confidence ≥ 8** only when the race window allows mutating shared state with a security or business consequence: TOCTOU on an approval flag, a one-time invite/coupon-redemption flag, a last-seat/last-slot counter, a signup/application uniqueness check. The mutation must be the exploit primitive, not a side effect. This is the same qualification `fintech.md` states for money-mutating state (balance, ledger) — this file's version applies to any other state-machine field.
+- **`race_condition` qualified floor — concrete state mutation**: **confidence ≥ 8** only when the race window allows mutating shared state with a security or business consequence: TOCTOU on an approval flag, a one-time invite/coupon-redemption flag, a last-seat/last-slot counter, a signup/application uniqueness check. The mutation must be the exploit primitive, not a side effect.
 - **`race_condition` confidence cap — read-side stale-cache races**: a pure read-side race where one observer briefly sees stale cached state, with no persisted mutation → **max confidence 4**. Not every "concurrent access without lock" is a security bug.
 
 ## State machine violations
@@ -28,7 +28,7 @@ Standard scanners cannot find these — they are logic errors, not syntax patter
 
 ## Race conditions with business impact
 
-Concurrent requests that produce an invalid state through a non-atomic check-then-act sequence. `fintech.md` states the same qualified floor for the money domain specifically (balance/ledger mutations); this section is the general form, for any state-machine field with a security or business consequence: an approval flag, a seat/slot counter, a one-time invite or coupon-redemption flag, a "claimed" marker.
+Concurrent requests that produce an invalid state through a non-atomic check-then-act sequence (money-domain races: `fintech.md`).
 
 - `if (record.status == 'pending') { record.status = 'approved'; ... }` without a row lock or optimistic-locking version check — two concurrent requests can both read `pending` and both apply the side effect of approval (double-approve).
 - Last-slot / last-seat reservation: capacity check and decrement are two separate statements, not one atomic `UPDATE ... WHERE remaining > 0`.
@@ -37,5 +37,5 @@ Concurrent requests that produce an invalid state through a non-atomic check-the
 
 ## Cross-references
 
-- Money-domain race conditions (balance debits, ledger mutations, payment idempotency) — see `fintech.md`, which restates the confidence floor above for that domain and adds money-specific patterns (double-charge, ledger invariants, FX arbitrage windows). `fintech.md` rides W6 (`trigger="has_fintech"`) and is only in scope on projects with detected fintech markers, unlike this file.
+- Money-domain race conditions, double-charge, ledger invariants, FX arbitrage windows — `fintech.md` (loaded only on projects with fintech markers).
 - Access-boundary violations disguised as a business-logic bypass (input to one operation bypassing a restriction enforced on a different operation for the same effect) — see `auth.md`.

@@ -13,30 +13,19 @@
 
 - Symfony password hasher `plaintext` or `md5`/`sha1` for User entity (security config's `password_hashers`, e.g. `config/packages/security.{yaml,php}`) — applied at `UserPasswordHasherInterface::hashPassword()` → weak password hashes in DB
 
-## Symfony JWT bundle pitfalls
+## JWT (lexik/jwt-authentication-bundle) — key material and lifetime
 
-- `lexik/jwt-authentication-bundle`: weak / hardcoded `JWT_PASSPHRASE` in `.env` (committed); short TTL not configured; `token_extractors` accepts token from insecure sources (query param) with cookie-auth
+Token extraction and verification (query-parameter extractor, custom authenticators, `Lcobucci\JWT\Configuration` without constraints, `web-token` loaders): `stacks/symfony/auth.md` → JWT. Generic JWT crypto: `integrations/jwt-generic/crypto.md`.
 
-## JWT (lexik/jwt-authentication-bundle) — extended
+- **Private signing key committed** — `config/jwt/private.pem` in git, a raw PEM / key value in `JWT_SECRET_KEY` in a committed `.env` (the bundle accepts either a file path or the key itself), or a committed HMAC secret → attacker re-signs tokens of any user → full authentication bypass. Sink_kind: `hardcoded_secret`, **confidence ≥ 9**.
+- **`JWT_PASSPHRASE` committed alone** (the recipe default in `.env`, with `config/jwt/*.pem` gitignored) does not allow re-signing — a `hardening` note unless a reachable copy of the private key is also found.
+- **Weak passphrase / HMAC key** for HS256 (short, dictionary word, the same as `APP_SECRET`).
+- **Token TTL far above the default** (`token_ttl: 31536000` — a year; the bundle default is 3600) with no refresh / revocation flow → a leaked token cannot be revoked.
 
-Complements the section of the same name above; here — the full set of bundle-specific patterns.
+## Secrets at rest in Doctrine columns
 
-- **`JWT_PASSPHRASE` / `JWT_PRIVATE_KEY` / `JWT_PUBLIC_KEY` in `.env` without `.env.local` override** (committed) → attacker re-signs tokens of any user → full authentication bypass. Sink_kind: `hardcoded_secret`. Cross-link: `auth.md` → JWT bundle and `core/crypto.md` → APP_SECRET.
-- **`token_extractors.query_parameter.enabled: true`** in `config/packages/lexik_jwt_authentication.yaml` with cookie/header auth: token ends up in the URL → leak via browser history, server access logs, `Referer` header. If query is the only extractor, assess whether it should be cookie/header.
-- **`kid` / `jwk` header passthrough**: only if the project has a **custom Authenticator** or a direct call to `JWSLoader`/`JWTEncoderInterface::decode()` that passes the `kid` header into a file-system path lookup without a whitelist → kid header injection (path traversal to an attacker-controlled keyfile). See `core/crypto.md` → JWT advanced.
-- **Token TTL is not configured or is too long** (`token_ttl: 3600` ok, `token_ttl: 31536000` — a year — not ok): absence of a refresh flow + long TTL → revocation is impossible.
-
-## JWT advanced (general patterns)
-
-All patterns from `core/crypto.md → JWT advanced` (kid header injection, jwk/x5u header injection, algorithm confusion RS256→HS256, aud/iss mismatch, nbf/iat skew without leeway) apply to Symfony identically. Symfony specifics:
-
-- **`Lcobucci\JWT\Configuration` directly (without the bundle)**: when creating `Configuration::forSymmetricSigner(...)` / `forAsymmetricSigner(...)`, validation constraints (`SignedWith`, `IssuedBy`, `PermittedFor`, `LooseValidAt`/`StrictValidAt`) are **optional**. If the developer forgot `setValidationConstraints([...])` or called `->validator()->validate($token)` without constraints → any signature/iss/aud is accepted. Grep `Lcobucci\JWT\Configuration` without a subsequent `setValidationConstraints`. Confidence ≥ 8 for projects using such tokens for authn.
-- **`web-token/jwt-framework` (if used)**: `JWSLoader` without a `signatureAlgorithms` whitelist → algorithm confusion possible; `JWKSet::createFromKeyData()` accepting an untrusted JWK without a `kid` whitelist.
-
-## Persistent OAuth credentials in plain `string` columns (Doctrine entity)
-
-- `#[ORM\Column(type: 'string')] $accessToken | $refreshToken | $clientSecret | $apiKey | $botToken | $authToken | $webhookSecret` — without a custom Doctrine Type / EncryptedStringType → encryption-at-rest gap
-- Also check JSON configs: `#[ORM\Column(type: Types::JSON)] $config` where `$config` serializes `botToken`/headers with `Authorization: Bearer ...` (typical pattern in notification channel / webhook mapping entities)
-- Sink_kind: `hardcoded_secret` (root_cause_family `crypto`)
+- `#[ORM\Column(type: 'string')] $accessToken | $refreshToken | $clientSecret | $apiKey | $botToken | $authToken | $webhookSecret` — without a custom Doctrine Type / encrypting listener → encryption-at-rest gap
+- Also check JSON configs: `#[ORM\Column(type: Types::JSON)] $config` where `$config` serializes bot tokens / headers with `Authorization: Bearer ...` (typical in notification-channel / webhook-mapping entities)
+- Sink_kind: `hardcoded_secret` with Category `secret_at_rest` — see the disambiguation row in `_meta.md`; do not invent an `other:plaintext_*` spelling
 - Threat: DB compromise (snapshot/backup leak / SQL injection / DBA insider) gives persistent access to all integrations of all tenants; refresh tokens usually live for months and are auto-renewed
-- Fix: Doctrine custom type with AES-256-GCM (key from `framework.secrets:` or KMS), `doctrine-encrypt-bundle`/`halite`
+- Fix: Doctrine custom type with AES-256-GCM (key from Symfony secrets or KMS), or store only a reference to a vault entry

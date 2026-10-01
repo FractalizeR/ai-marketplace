@@ -25,8 +25,3 @@
 
 - Custom session handler that stores objects via `serialize()` and reads via `unserialize()` — acceptable, but if the cookie is protected only by a signature without encryption and the key is compromised, object injection is possible
 - `signed_cookie` / `encrypted_cookie` with weak keys (see `crypto.md`)
-
-## Webhook payloads
-
-- Webhook deserialize without signature verification — attacker sends any payload (see also `auth.md`)
-- Idempotency: repeated deserialize of the same webhook → duplicate side-effects

@@ -28,26 +28,15 @@
 - `$this->render($request->get('tpl') . '.html.twig')` — reachability of foreign templates
 - `{% include template_from_string(user_input) %}`
 - `{{ include(user_input) }}`
-- Mailer: `$email->htmlTemplate($userControlledName)` without a whitelist — dynamic Twig template name
+- Mailer: `TemplatedEmail::htmlTemplate($name)` / `textTemplate($name)` with a user-controlled `$name` without a whitelist — dynamic Twig template name
 
-## Mailer (Symfony Mailer)
+## Mailer / Notifier
 
-- `TemplatedEmail::htmlTemplate($name)` with user-controlled `$name`
-- `TemplatedEmail::textTemplate($name)` with user-controlled `$name`
-- Passing user data into context without sanitization, then `|raw` in the email template
-- User-controlled subject rendered through Twig without escape
-
-## Notifier (Symfony Notifier)
-
-- `Notification::content($userInput)` — if content is rendered through Twig in some channel
-- Chat/SMS templates with `|raw` user input
-- `EmailMessage::fromNotification()` with user-controlled context
+- User data passed into a `TemplatedEmail` / notification context and printed with `|raw` (or a user-controlled subject / content run through `createTemplate()`) — HTML injection into e-mails, SSTI when it reaches a template compile step
 
 ## Error rendering
 
-- Custom `ErrorRenderer` rendering stacktrace / exception message into HTML without escape
-- `KernelEvents::EXCEPTION` listener returning a Response with user input in the body
-- Default Symfony error page in production mode (must be disabled via `framework.web_link.enabled: false` and `debug: false`)
+- Custom `ErrorRenderer` / `KernelEvents::EXCEPTION` listener rendering the exception message or user input into HTML without escaping → `unsafe_html_render`. What error responses disclose in production (error controller, debug mode): `stacks/symfony/disclosure.md` → Error responses in production.
 
 ## XSS via non-obvious channels
 

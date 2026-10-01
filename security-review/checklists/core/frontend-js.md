@@ -1,4 +1,4 @@
-# Frontend JavaScript (Ember / Vue / Stimulus / plain JS)
+# Frontend JavaScript (plain JS / Ember / Vue / Stimulus)
 
 **These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink + concrete exploit path), reporting is **mandatory**, even if it does not fall under any of the items below. The checklist is a search priority pointer, not a filter.
 
@@ -21,32 +21,13 @@
 - Credentials in query params (logs, referer leak)
 - Client-side routing: sensitive data (token, email) in URL/query without redacting
 
-## Ember.js
+## Framework raw-HTML and dynamic sinks (Ember / Vue / Stimulus / others)
 
-- Handlebars: `{{{unescaped}}}` (triple-stash) with user input — XSS
-- `htmlSafe()`, `Ember.String.htmlSafe()` with untrusted data
-- DOM manipulation via `this.$()` with concatenation
-- Computed properties: race conditions on async with critical data
-- Ember Data: leak of sensitive attributes into JSON API responses
-- Unsafe relationship serialization
-- Services: storing tokens in localStorage
-- Actions: handling user input without validation before sending to the backend
-
-## Vue.js
-
-- `v-html="userInput"` — direct XSS
-- `:is="userInput"` (dynamic components) with untrusted input
-- `v-bind:innerHTML`, `domProps.innerHTML`
-- Unsafe binding in `href`, `src`: a check for `javascript:` and `data:` URIs is mandatory
-- Vuex: storing tokens/passwords in state (leak via Vue DevTools in prod)
-- `mounted()`, `created()` with user-controlled operations without validation
-
-## Stimulus / asset pipelines
-
-- Stimulus controllers accepting data attributes without validation → DOM XSS if they reach `innerHTML`
-- `importmap.php`: import URL with user-controlled fragments
-- Webpack entries with user-controlled parameters in build config (rare, but possible in dev-server)
-- `HtmlWebpackPlugin` templates with unsafe inject logic
+- Ember / Handlebars: `{{{value}}}` triple-stash, `htmlSafe()` / `Ember.String.htmlSafe()` on untrusted data
+- Vue: `v-html="userInput"`, `domProps.innerHTML`, `:is="userInput"` (dynamic component from input)
+- Stimulus / plain controllers: values from `data-*` attributes or the URL written into `innerHTML` / `insertAdjacentHTML`
+- Any framework: user-controlled `href` / `src` bindings without a `javascript:` / `data:` scheme check; tokens or passwords kept in client state stores (Vuex / Pinia / Ember services) that persist to `localStorage`
+- `importmap.php` / bundler entries built from user-controlled fragments (rare; dev-server configs)
 
 ## API / AJAX calls
 

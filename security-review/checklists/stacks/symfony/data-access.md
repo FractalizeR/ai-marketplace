@@ -14,7 +14,7 @@
 - Concatenation of user input into DQL: `$em->createQuery("SELECT u FROM User u WHERE u.name = '$name'")`
 - Use of `CONCAT()` in DQL with user input without parameterization
 - Custom Repository methods building DQL via `.` (concatenation) instead of `->setParameter()`
-- Dynamic ORDER BY via concatenation: `->orderBy('u.' . $_GET['sort'])` (whitelist required)
+- Identifier from the request in DQL / QueryBuilder (`->orderBy('u.' . $sort->field, $sort->dir)`, `->addOrderBy("$alias.$key")`, filter keys iterated into `andWhere("e.$field ...")`): see `core/data-access.md` → Identifier injection and its floor. Symfony forms of a forced allow-list: a DTO with `#[Assert\Choice]` / a backed-enum property bound via `#[MapRequestPayload]` / `#[MapQueryString]` (validation runs before the action), a Form with `ChoiceType`, a repository map. Report only when the request value is traced into concatenation / interpolation of a DQL / SQL string or a `QueryBuilder` expression with no such step. Safe without an allow-list: `findBy($criteria, $orderBy)` / `findOneBy()` and `Criteria` + `matching()` — the entity persister checks field names against class metadata and accepts only `ASC` / `DESC`.
 - `CASE WHEN ... THEN ... END` with user input in the condition
 
 ## QueryBuilder — typical mistakes
@@ -48,7 +48,7 @@ GraphQL endpoints act as a universal data-access layer: one HTTP request with an
   - webonyx: absence of `MaxQueryDepth` / `MaxQueryComplexity` rule in `GraphQL\Server`/`GraphQL::executeQuery()` → DoS via nested selections.
   - overblog/graphql-bundle: absence of `overblog_graphql.security.query_max_complexity` / `query_max_depth` in config → same.
   - Sink_kind: `other:graphql_unbounded_query` (root_cause_family: `business_logic`) or the closest `missing_authz` if depth bypasses pagination. Confidence ≥ 7 for prod endpoints without limits.
-- **Alias batching DoS**: one HTTP request contains N aliases of one field (`{ a1: user(id:1) {...} a2: user(id:2) {...} ... a1000: user(id:1000) {...} }`) → N SQL queries / N resolver invocations per single HTTP request. Without an alias cap (overblog `query_max_complexity` helps partially) or rate limit on alias count → bypass of the regular per-request rate limit.
+- **Alias batching DoS**: one HTTP request contains N aliases of one field (`{ a1: user(id:1) {...} a2: user(id:2) {...} ... a1000: user(id:1000) {...} }`) → N SQL queries / N resolver invocations per single HTTP request. Without an alias cap (overblog `query_max_complexity` helps partially) or rate limit on alias count → bypass of the regular per-request rate limit. When the aliased field is a login / OTP / code-verification / notification mutation, the bypass is `rate_limit_missing`.
 - **Introspection in prod as an enumeration vector**: attacker maps the **entire** schema via `__schema { types { name fields { name type { name } } } }` → knows PII fields, role fields, admin-only mutations → targeted attack. Introspection itself is information disclosure (see `auth.md` → GraphQL for the floor), plus it accelerates any downstream attacks. Sink_kind: `other:graphql_introspection_enabled` (root_cause_family: `disclosure`).
 - **Resolver returns entity entirely without projection**: overblog resolver returns `$entity->toArray()` / `$em->getRepository(...)->find($id)` directly → all fields (including `passwordHash`, `apiToken`, `mfaSecret`) leave to the client. Sink_kind: `secret_in_response` or `sensitive_field_unmasked` — see `output-render.md` → GraphQL output filtering in detail.
 
@@ -56,7 +56,7 @@ GraphQL endpoints act as a universal data-access layer: one HTTP request with an
 
 ## Recipe-driven recall (`routes_authz_matrix`)
 
-Wave 1-C added the concept `route_authz_matrix` → the recipe resolves it into `recon_bags.stack.symfony.routes_authz_matrix`. Wave 2-D will actually start emitting this section from the recipe; until then the section may be absent. The checklist must work in both branches — **graceful fallback** to grep when the section is absent.
+The recipe emits `recon_bags.stack.symfony.routes_authz_matrix` (route → controller → authz evidence). The section may be absent or not interpreted (no console, unsupported Symfony version), so work in both branches — **graceful fallback** to grep when it is absent.
 
 **Branch 1 — section is present (`recon_bags.stack.symfony.routes_authz_matrix.status` is `ok` or `partial`):**
 
