@@ -1,0 +1,24 @@
+{
+    "packages": [
+        {
+            "name": "acme/health-bundle",
+            "type": "symfony-bundle",
+            "install-path": "../acme/health-bundle",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\HealthBundle\\": "src/"
+                }
+            }
+        },
+        {
+            "name": "acme/optimized-only",
+            "type": "library",
+            "install-path": "../acme/optimized-only",
+            "autoload": {
+                "classmap": [
+                    "src/"
+                ]
+            }
+        }
+    ]
+}

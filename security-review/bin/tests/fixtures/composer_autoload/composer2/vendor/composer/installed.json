@@ -1,0 +1,65 @@
+{
+    "packages": [
+        {
+            "name": "acme/health-bundle",
+            "type": "symfony-bundle",
+            "install-path": "../acme/health-bundle",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\HealthBundle\\": "src/"
+                }
+            }
+        },
+        {
+            "name": "acme/auth-kit",
+            "type": "library",
+            "install-path": "../acme/auth-kit",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\AuthKit\\": [
+                        "lib/",
+                        "src/"
+                    ]
+                }
+            }
+        },
+        {
+            "name": "acme/auth-kit-extra",
+            "type": "library",
+            "install-path": "../acme/auth-kit-extra",
+            "autoload": {
+                "psr-4": {
+                    "Acme\\AuthKit\\Extra\\": "src/"
+                }
+            }
+        },
+        {
+            "name": "acme/legacy-lib",
+            "type": "library",
+            "install-path": "../acme/legacy-lib",
+            "autoload": {
+                "psr-0": {
+                    "AcmeLegacy_": "lib/",
+                    "Acme\\Legacy\\": "lib/"
+                }
+            }
+        },
+        {
+            "name": "acme/optimized-only",
+            "type": "library",
+            "install-path": "../acme/optimized-only",
+            "autoload": {
+                "classmap": [
+                    "src/"
+                ]
+            }
+        },
+        {
+            "name": "acme/meta",
+            "type": "metapackage",
+            "install-path": null
+        }
+    ],
+    "dev": true,
+    "dev-package-names": []
+}
