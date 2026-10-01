@@ -75,6 +75,23 @@ CONDITION_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Mirrored from `security-review/bin/dedupe/models.py` like CONDITION_KEYS.
+# A hardening note carrying one of these keys (or any `other:` key) asserts a
+# precondition, i.e. someone is affected once it holds, so the verifier must
+# decide whether it is a defect. The key test covers a findings.json written
+# before the engine started setting the flag.
+FLAG_HARDENING_WITH_PRECONDITION = "[HARDENING_WITH_PRECONDITION]"
+HARDENING_PRECONDITION_KEYS: frozenset[str] = frozenset(
+    {
+        "needs_trusted_integration_compromise",
+        "internal_network_only",
+        "admin_only",
+        "deployment_control_not_in_source",
+    }
+)
+# Bundle text only -- never written back as a findings.json flag.
+RECLASS_DECISION_MARKER = "(reclass decision required)"
+
 _RESOLUTION_VERDICTS = ("rejected", "reaffirmed")
 
 UNIT_ID_RE = re.compile(r"[a-z0-9]+")
@@ -348,6 +365,29 @@ def load(review_root: Path) -> list[Record]:
     return records
 
 
+def has_precondition_key(keys) -> bool:
+    """Whether any of `keys` is a hardening precondition (mirror or `other:`)."""
+    return any(k in HARDENING_PRECONDITION_KEYS or k.startswith("other:") for k in keys)
+
+
+def needs_reclass_decision(record: Record) -> bool:
+    """A hardening record the verifier must classify as defect or observation."""
+    if record.verdict != "hardening":
+        return False
+    return FLAG_HARDENING_WITH_PRECONDITION in record.flags or has_precondition_key(record.condition_keys)
+
+
+def unflagged_precondition_hardening(records: list[Record]) -> list[str]:
+    """record_ids of hardening records with a precondition key but no flag."""
+    return [
+        r.record_id
+        for r in records
+        if r.verdict == "hardening"
+        and FLAG_HARDENING_WITH_PRECONDITION not in r.flags
+        and has_precondition_key(r.condition_keys)
+    ]
+
+
 def summarize(records: list[Record]) -> dict:
     counts: dict[str, int] = {"confirmed": 0, "needs_validation": 0, "hardening": 0}
     for r in records:
@@ -496,6 +536,8 @@ def _render_bucket_record(r: Record) -> str:
         lines.append(f"* **condition_keys**: {', '.join(r.condition_keys)}")
     if r.flags:
         lines.append(f"* **flags**: {' '.join(r.flags)}")
+    if needs_reclass_decision(r):
+        lines.append("* **reclass_decision**: required (flag or precondition key)")
     lines.append(f"* **matched_to**: {r.matched_to or '(standalone)'}")
     src = r.source_file + (f" ({r.slice_id})" if r.slice_id else "")
     lines.append(f"* **source**: {src}")
@@ -529,7 +571,7 @@ def _render_manifest(unit_records: list[Record]) -> str:
             r.sink_hash,
             loc,
             r.sink_kind or "—",
-            " ".join(r.flags) or "—",
+            " ".join(r.flags + ((RECLASS_DECISION_MARKER,) if needs_reclass_decision(r) else ())) or "—",
             r.matched_to or "—",
         ]
         lines.append("| " + " | ".join(_manifest_cell(c) for c in cells) + " |")
@@ -1066,6 +1108,14 @@ def main(argv: list[str] | None = None) -> int:
     if archived is not None:
         summary["archived_previous_to"] = str(archived)
     print(json.dumps(summary, indent=2))
+    unflagged = unflagged_precondition_hardening(records)
+    if unflagged:
+        print(
+            f"WARNING: {len(unflagged)} hardening record(s) carry a precondition key but no "
+            f"{FLAG_HARDENING_WITH_PRECONDITION} flag — findings.json predates fr-security-review 5.2; "
+            f"re-run dedupe_findings.py 5.2+ on {audit_root} so REPORT.md flags them too.",
+            file=sys.stderr,
+        )
 
     if grouping is not None:
         bundles_dir = work_dir / "bundles"

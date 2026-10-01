@@ -1059,5 +1059,170 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self._parsed()["project_root_resolved"], [3, 5])
 
 
+
+def _bucket_row(verdict, sink_hash, *, keys=(), flags=(), line=3):
+    row = {
+        "verdict": verdict, "sink_hash": sink_hash, "matched_to": None,
+        "sink_file": "src/Example/Svc.php", "sink_line": line, "sink_kind": "csrf_missing",
+        "root_cause_family": "authz", "enclosing_symbol": "Svc::run",
+        "condition_keys": list(keys), "source_file": "W1.md", "slice_id": "W1", "flags": list(flags),
+    }
+    if verdict == "hardening":
+        row["text"] = "Synthetic hardening note."
+    else:
+        row["claimed_root_cause"] = "Synthetic lead."
+        row["blockers"] = ["synthetic blocker"]
+    return row
+
+
+def _write_bucket_findings(review_root: Path, *, needs_validation=(), hardening=()) -> Path:
+    review_root.mkdir(parents=True, exist_ok=True)
+    (review_root / "findings.json").write_text(
+        json.dumps({
+            "schema_version": 1, "confirmed": [],
+            "needs_validation": list(needs_validation), "hardening": list(hardening),
+        }),
+        encoding="utf-8",
+    )
+    return review_root
+
+
+def _record(verdict, keys=(), flags=()) -> pf.Record:
+    return pf.Record(
+        record_id=f"{verdict}#0", verdict=verdict, sink_hash="0a0a0a0a",
+        sink_file="src/Example/Svc.php", sink_line=3, sink_kind="csrf_missing",
+        root_cause_family="authz", enclosing_symbol="Svc::run",
+        condition_keys=tuple(keys), flags=tuple(flags),
+    )
+
+
+class NeedsReclassDecisionTests(unittest.TestCase):
+    def test_flag_alone_requires_a_decision(self):
+        self.assertTrue(pf.needs_reclass_decision(_record("hardening", flags=[pf.FLAG_HARDENING_WITH_PRECONDITION])))
+
+    def test_each_precondition_key_without_flag_requires_a_decision(self):
+        self.assertEqual(len(pf.HARDENING_PRECONDITION_KEYS), 4)
+        for key in sorted(pf.HARDENING_PRECONDITION_KEYS):
+            with self.subTest(key=key):
+                self.assertTrue(pf.needs_reclass_decision(_record("hardening", keys=[key])))
+
+    def test_other_key_requires_a_decision(self):
+        self.assertTrue(pf.needs_reclass_decision(_record("hardening", keys=["other:synthetic_precondition"])))
+
+    def test_non_precondition_key_does_not(self):
+        self.assertFalse(pf.needs_reclass_decision(_record("hardening", keys=["needs_separate_primitive"])))
+        self.assertFalse(pf.needs_reclass_decision(_record("hardening")))
+
+    def test_non_hardening_never_does(self):
+        for verdict in ("confirmed", "needs_validation"):
+            with self.subTest(verdict=verdict):
+                self.assertFalse(pf.needs_reclass_decision(
+                    _record(verdict, keys=["admin_only", "other:x"], flags=[pf.FLAG_HARDENING_WITH_PRECONDITION])
+                ))
+
+    def test_unflagged_lists_only_keyed_hardening_without_flag(self):
+        records = [
+            _record("hardening", keys=["admin_only"]),
+            _record("hardening", keys=["admin_only"], flags=[pf.FLAG_HARDENING_WITH_PRECONDITION]),
+            _record("hardening", keys=["needs_separate_primitive"]),
+            _record("needs_validation", keys=["admin_only"]),
+        ]
+        records = [pf.Record(**{**r.__dict__, "record_id": f"{r.verdict}#{i}"}) for i, r in enumerate(records)]
+        self.assertEqual(pf.unflagged_precondition_hardening(records), ["hardening#0"])
+
+
+class ReclassMarkerBundleTests(unittest.TestCase):
+    """Phase 3 marks a hardening record that needs a reclass decision, in the
+    manifest's flags cell and in the record's block -- synthetic findings.json."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        review_root = _write_bucket_findings(
+            Path(cls.tmp.name) / "review",
+            needs_validation=[_bucket_row("needs_validation", "1a1a1a1a", keys=["admin_only"], line=1)],
+            hardening=[
+                _bucket_row("hardening", "2b2b2b2b", keys=["admin_only"],
+                            flags=[pf.FLAG_HARDENING_WITH_PRECONDITION], line=2),
+                _bucket_row("hardening", "3c3c3c3c", keys=["other:synthetic_precondition"], line=3),
+                _bucket_row("hardening", "4d4d4d4d", keys=["needs_separate_primitive"], line=4),
+            ],
+        )
+        records = pf.load(review_root)
+        out_dir = Path(cls.tmp.name) / "bundles"
+        pf.bundle(records, {"u1leads": [r.record_id for r in records]}, review_root=review_root, out_dir=out_dir)
+        cls.text = (out_dir / "u1leads.md").read_text(encoding="utf-8")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _flags_cell(self, record_id: str) -> str:
+        for line in self.text.split("\n\n---\n\n", 1)[0].splitlines():
+            cells = [c.strip() for c in line.strip("|").split(" | ")]
+            if cells[0] == record_id:
+                return cells[5]
+        self.fail(f"{record_id} not in manifest")
+
+    def _block(self, sink_hash: str) -> str:
+        blocks = [b for b in self.text.split("### ") if f"(sink_hash={sink_hash})" in b]
+        self.assertEqual(len(blocks), 1)
+        return blocks[0]
+
+    def test_manifest_header_is_unchanged(self):
+        self.assertIn(
+            "| record_id | verdict | sink_hash | file:line | sink_kind | flags | matched_to |\n|---|---|---|---|---|---|---|\n",
+            self.text,
+        )
+
+    def test_manifest_flags_cell_carries_the_marker(self):
+        self.assertEqual(
+            self._flags_cell("hardening#0"),
+            f"{pf.FLAG_HARDENING_WITH_PRECONDITION} {pf.RECLASS_DECISION_MARKER}",
+        )
+        self.assertEqual(self._flags_cell("hardening#1"), pf.RECLASS_DECISION_MARKER)
+        self.assertEqual(self._flags_cell("hardening#2"), "—")
+        self.assertEqual(self._flags_cell("needs_validation#0"), "—")
+
+    def test_block_carries_the_decision_line(self):
+        line = "* **reclass_decision**: required (flag or precondition key)"
+        self.assertIn(line, self._block("2b2b2b2b"))
+        self.assertIn(line, self._block("3c3c3c3c"))
+        self.assertNotIn("reclass_decision", self._block("4d4d4d4d"))
+        self.assertNotIn("reclass_decision", self._block("1a1a1a1a"))
+
+
+class UnflaggedPreconditionWarningTests(unittest.TestCase):
+    """Phase 1 warns about a pre-5.2 findings.json whose hardening records
+    carry a precondition key without the engine's flag; exit stays 0."""
+
+    def _phase1(self, hardening) -> tuple[int, str, str]:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            review_root = _write_bucket_findings(base / "review", hardening=hardening)
+            project = fixtures_lib.build_project_tree(base / "project", ["src/Example/Svc.php"])
+            return _run_main([
+                str(review_root), "--tickets-root", str(base / "tickets"), "--project-root", str(project),
+            ])
+
+    def test_unflagged_keyed_record_is_warned_about(self):
+        rc, _, err = self._phase1([
+            _bucket_row("hardening", "2b2b2b2b", keys=["internal_network_only"]),
+            _bucket_row("hardening", "3c3c3c3c", keys=["admin_only"], flags=[pf.FLAG_HARDENING_WITH_PRECONDITION]),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("WARNING: 1 hardening record(s) carry a precondition key", err)
+        self.assertIn("re-run dedupe_findings.py 5.2+", err)
+
+    def test_flagged_or_keyless_records_are_not(self):
+        rc, _, err = self._phase1([
+            _bucket_row("hardening", "2b2b2b2b", keys=["admin_only"], flags=[pf.FLAG_HARDENING_WITH_PRECONDITION]),
+            _bucket_row("hardening", "3c3c3c3c"),
+            _bucket_row("hardening", "4d4d4d4d", keys=["needs_separate_primitive"]),
+        ])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("WARNING", err)
+
+
 if __name__ == "__main__":
     unittest.main()
