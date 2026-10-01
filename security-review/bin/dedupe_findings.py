@@ -139,6 +139,7 @@ _RECON_GAP_HEADS = {
     "coverage": "Recon enumerated fewer entities than the source contains",
     "extractor_failed": "Recon extractor failed",
     "uninterpreted": "Recon found configuration it could not interpret",
+    "unresolved_entry": "Recon could not resolve the source file of entry points",
 }
 
 
@@ -162,8 +163,10 @@ def read_recon_gaps(review_root: Path, waves_plan: list[dict] | None) -> list[st
     slice's `target_files` of `waves_plan`; says nothing about whether that
     slice ran) and "NOT routed" (cut by the gap-wave
     cap, `--scope`, vendor/tests filtering, ...). Without a plan the split is
-    undefined and only the file count is reported. Missing / corrupt file or
-    empty `items` -> `[]`; an unknown `schema_version` -> warning + `[]`.
+    undefined and only the file count is reported. An `unresolved_entry` entry
+    has no files to split: its line says nothing reached a worker, with or
+    without a plan. Missing / corrupt file or empty `items` -> `[]`; an unknown
+    `schema_version` -> warning + `[]`.
     """
     path = review_root / RECON_GAPS_NAME
     if not path.is_file():
@@ -191,6 +194,14 @@ def read_recon_gaps(review_root: Path, waves_plan: list[dict] | None) -> list[st
         label = str(item.get("label", "")) or "?"
         section = str(item.get("section_path", "")) or "?"
         head = _RECON_GAP_HEADS.get(kind, "Recon gap")
+        if kind == "unresolved_entry":
+            # Zero files would otherwise render "0 routed ... 0 NOT routed", which reads as fully covered.
+            detail = f"{head}: `{label}` (section `{section}`)."
+            reason = str(item.get("reason") or "").rstrip(". ")
+            if reason:
+                detail += f" {reason}."
+            lines.append(detail + " Source files of these entry points were not routed to any worker.")
+            continue
         detail = f"{head}: `{label}` (section `{section}`"
         status = item.get("status")
         if status:

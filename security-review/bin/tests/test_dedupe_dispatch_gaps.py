@@ -180,6 +180,60 @@ class ReadReconGapsUnitTests(unittest.TestCase):
         self.assertEqual(a, b)
 
 
+def _unresolved_entry_item(**overrides) -> dict:
+    item = {
+        "kind": "unresolved_entry", "section_path": "attack_surface.http_controllers",
+        "label": "entry handlers", "files": [],
+        "reason": "2 handler(s) without a source file: Acme\\Vendor\\PingController, Acme\\Vendor\\StatusController",
+    }
+    item.update(overrides)
+    return item
+
+
+class ReadReconGapsUnresolvedEntryTests(unittest.TestCase):
+    _FIXED_TAIL = "Source files of these entry points were not routed to any worker."
+
+    def _lines(self, d: str, items: list, plan):
+        root = Path(d)
+        (root / "recon_gaps.json").write_text(json.dumps(_gaps_payload(items=items)), encoding="utf-8")
+        return dff.read_recon_gaps(root, plan)
+
+    def test_line_has_reason_and_no_routing_counters(self):
+        for plan in (_plan(("W1_PART1", ["src/A.php"])), None):
+            with self.subTest(plan=plan is not None), tempfile.TemporaryDirectory() as d:
+                (line,) = self._lines(d, [_unresolved_entry_item()], plan)
+            self.assertEqual(
+                line,
+                "Recon could not resolve the source file of entry points: `entry handlers` "
+                "(section `attack_surface.http_controllers`). 2 handler(s) without a source file: "
+                "Acme\\Vendor\\PingController, Acme\\Vendor\\StatusController. " + self._FIXED_TAIL,
+            )
+            self.assertNotIn("routed to review", line)
+            self.assertNotIn("NOT routed", line)
+            self.assertNotIn("review status unknown", line)
+
+    def test_reason_trailing_period_is_not_doubled_and_missing_reason_is_skipped(self):
+        with tempfile.TemporaryDirectory() as d:
+            (with_dot,) = self._lines(d, [_unresolved_entry_item(reason="Acme\\X.")], None)
+        self.assertIn("). Acme\\X. Source files", with_dot)
+        with tempfile.TemporaryDirectory() as d:
+            (no_reason,) = self._lines(d, [_unresolved_entry_item(reason="")], None)
+        self.assertIn("(section `attack_surface.http_controllers`). " + self._FIXED_TAIL, no_reason)
+
+    def test_neighbour_kinds_render_unchanged(self):
+        plan = _plan(
+            ("W1_PART1", ["src/A.php", "src/B.php"]),
+            ("WGAP_PART1", ["src/C.php", "src/Model/M1.php"]),
+        )
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            baseline = self._lines(d1, _gaps_payload()["items"], plan)
+            mixed = self._lines(d2, [_unresolved_entry_item(), *_gaps_payload()["items"]], plan)
+        self.assertEqual(len(mixed), 4)
+        # (kind, section_path, label) ordering puts unresolved_entry after the three existing kinds
+        self.assertEqual(mixed[:3], baseline)
+        self.assertIn(self._FIXED_TAIL, mixed[3])
+
+
 class ReconGapsInReportTests(unittest.TestCase):
     def _run_report(self, review: Path, *extra: str) -> str:
         waves = review / "waves"
@@ -207,6 +261,20 @@ class ReconGapsInReportTests(unittest.TestCase):
             (review / "recon_gaps.json").write_text(json.dumps(_gaps_payload()), encoding="utf-8")
             text = self._run_report(review)
         self.assertIn("review status unknown (no plan given)", text)
+
+    def test_unresolved_entry_renders_in_coverage_gaps(self):
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d)
+            payload = _gaps_payload(items=[_unresolved_entry_item()])
+            (review / "recon_gaps.json").write_text(json.dumps(payload), encoding="utf-8")
+            plan = review / "waves_plan.json"
+            plan.write_text(json.dumps(_plan(("W1_PART1", ["src/A.php"]))), encoding="utf-8")
+            text = self._run_report(review, "--waves-plan", str(plan))
+        # REPORT.md wraps long bullets; compare on collapsed whitespace
+        section = " ".join(text.split("## Coverage Gaps", 1)[1].split("## Checklist coverage", 1)[0].split())
+        self.assertIn("Recon could not resolve the source file of entry points: `entry handlers`", section)
+        self.assertIn("Source files of these entry points were not routed to any worker.", section)
+        self.assertNotIn("NOT routed", section)
 
     def test_no_file_means_no_section(self):
         with tempfile.TemporaryDirectory() as d:
