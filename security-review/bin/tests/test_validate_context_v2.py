@@ -1274,7 +1274,9 @@ def _fake_recipe(probes, source_roots=("src",)):
     return FakeRecipe()
 
 
-class GapCollector(unittest.TestCase):
+class _GapFixture:
+    """A temp project + review root; every core section an `unknown` stub."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -1309,6 +1311,8 @@ class GapCollector(unittest.TestCase):
     def by_kind(self, res, kind):
         return [g for g in res.gaps if g["kind"] == kind]
 
+
+class GapCollector(_GapFixture, unittest.TestCase):
     def test_generic_recipe_gap_files_come_from_outside_src_and_app(self):
         from recon.recipes import generic_php
         self.php("lib/Service.php", "public/index.php", "vendor/x/Y.php",
@@ -1521,6 +1525,300 @@ class GapCollector(unittest.TestCase):
         self.assertEqual(symfony.SOURCE_ROOTS, ("src", "app"))
         self.assertEqual(laravel.SOURCE_ROOTS, ("app",))
         self.assertEqual(generic_php.SOURCE_ROOTS, (".",))
+
+
+# ---------------------------------------------------------------------------
+# Routing sanity: declared files, entry items without a file, secrets shape.
+# ---------------------------------------------------------------------------
+
+
+class DeclaredFilesSanity(_GapFixture, unittest.TestCase):
+    def files_warnings(self, res):
+        return [w for w in res.warnings if w.startswith("sanity[files]:")]
+
+    def test_missing_item_file_and_source_file_warn_without_a_gap(self):
+        self.php("src/Keep.php")
+        self.context({
+            "serialization": "status: ok\nitems:\n  - kind: normalizer\n    file: src/Gone.php\n"
+                             "  - kind: normalizer\n    file: src/Keep.php",
+            "secrets": "status: ok\ndata:\n  hardcoded_secrets: []\nsource_files:\n  - .env.local",
+        })
+        res = self.sanity()
+        self.assertTrue(res.ok(), res.errors)
+        self.assertEqual(self.files_warnings(res), [
+            "sanity[files]: 2 declared file(s) not on disk: .env.local (secrets), src/Gone.php (serialization)",
+        ])
+        self.assertEqual(res.gaps, [])
+
+    def test_pending_source_files_are_checked_and_items_are_not(self):
+        self.php("src/Keep.php")
+        self.context({
+            "auth_layer": "status: pending_enrichment\nenrichment_hint: x\nsource_files:\n  - config/gone.yaml",
+            "serialization": "status: pending_enrichment\nitems:\n  - file: src/Gone.php",
+            "data_access": "status: none\nitems:\n  - file: src/AlsoGone.php",
+        })
+        (line,) = self.files_warnings(self.sanity())
+        self.assertIn("1 declared file(s) not on disk: config/gone.yaml (auth_layer)", line)
+
+    def test_probe_section_is_not_reported_twice(self):
+        self.php("src/AController.php")
+        self.context({"attack_surface": (
+            "status: ok\nitems:\n"
+            "  - kind: http_route\n    file: src/AController.php\n"
+            "  - kind: http_route\n    file: src/GoneController.php\n"
+            "  - kind: cli_command\n    file: src/GoneCommand.php")})
+        res = self.sanity([self.probe("attack_surface", "src/*Controller.php", "HTTP controllers",
+                                      kind_filter="http_route")])
+        self.assertIn("sanity[HTTP controllers]: 1 declared file(s) not on disk: src/GoneController.php",
+                      res.warnings)
+        # The kind outside the probe's filter is still checked, once.
+        self.assertEqual(self.files_warnings(res), [
+            "sanity[files]: 1 declared file(s) not on disk: src/GoneCommand.php (attack_surface)",
+        ])
+
+    def test_vendor_and_hidden_files_count_as_present(self):
+        self.php("vendor/acme/health/src/HealthController.php", "src/.gen/Gen.php")
+        self.context({"attack_surface": (
+            "status: ok\nitems:\n"
+            "  - kind: http_route\n    handler: \"Acme\\\\Health\\\\HealthController::check\"\n"
+            "    file: vendor/acme/health/src/HealthController.php\n    package: acme/health\n"
+            "  - kind: http_route\n    file: src/.gen/Gen.php")})
+        res = self.sanity()
+        self.assertEqual(self.files_warnings(res), [])
+        self.assertEqual(res.gaps, [])
+
+    def test_escaping_and_absolute_paths_are_not_on_disk(self):
+        self.php("src/Keep.php")
+        (self.project.parent / "outside.php").write_text("<?php\n")
+        self.context({"serialization": (
+            "status: ok\nitems:\n  - file: ../outside.php\n"
+            f"  - file: {self.project / 'src' / 'Keep.php'}")})
+        (line,) = self.files_warnings(self.sanity())
+        self.assertTrue(line.startswith("sanity[files]: 2 declared file(s) not on disk:"), line)
+
+    def test_preview_is_capped_at_five(self):
+        self.php("src/Keep.php")
+        items = "".join(f"\n  - file: src/Gone{i}.php" for i in range(7))
+        self.context({"serialization": f"status: ok\nitems:{items}"})
+        (line,) = self.files_warnings(self.sanity())
+        self.assertTrue(line.startswith("sanity[files]: 7 declared file(s) not on disk:"), line)
+        self.assertTrue(line.endswith("(+2 more)"), line)
+
+
+class EntryFilesSanity(_GapFixture, unittest.TestCase):
+    def routes(self, *handlers: str, file: str = "") -> str:
+        body = "".join(
+            f"\n  - kind: http_route\n    surface_type: entry\n    identifier: r{i}\n"
+            f"    handler: {json.dumps(h)}\n    file: \"{file}\""
+            for i, h in enumerate(handlers))
+        return f"status: ok\nitems:{body}"
+
+    def entry_warnings(self, res):
+        return [w for w in res.warnings if w.startswith("sanity[entry_files]:")]
+
+    def test_unresolved_fqn_is_a_warning_and_a_gap_without_files(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": self.routes(
+            "Acme\\Health\\HealthController::check", "\\Acme\\Health\\HealthController::ping")})
+        res = self.sanity()
+        self.assertTrue(res.ok(), res.errors)
+        self.assertEqual(self.entry_warnings(res), [
+            "sanity[entry_files]: 2 entry item(s) without a source file (class not resolved): "
+            "Acme\\Health\\HealthController",
+        ])
+        (gap,) = self.by_kind(res, "unresolved_entry")
+        self.assertEqual(
+            {k: gap[k] for k in ("section_path", "label", "files", "status")},
+            {"section_path": "attack_surface", "label": "entry handlers", "files": [], "status": "ok"})
+        self.assertIn("Acme\\Health\\HealthController", gap["reason"])
+
+    def test_reason_previews_at_most_ten_handlers(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": self.routes(*(f"Acme\\C{i:02d}Controller" for i in range(12)))})
+        (gap,) = self.by_kind(self.sanity(), "unresolved_entry")
+        self.assertTrue(gap["reason"].startswith("12 entry item(s)"), gap["reason"])
+        self.assertIn("Acme\\C09Controller (+2 more)", gap["reason"])
+        self.assertNotIn("C10", gap["reason"])
+
+    def test_file_less_app_class_with_an_existing_conventional_file_is_routed(self):
+        self.php("src/Controller/HomeController.php")
+        self.context({"attack_surface": self.routes("App\\Controller\\HomeController::index")})
+        res = self.sanity()
+        self.assertEqual((self.entry_warnings(res), res.gaps), ([], []))
+
+    def test_app_class_in_a_user_excluded_directory_or_without_a_file_is_unresolved(self):
+        self.php("src/Controller/Legacy/OldController.php")
+        self.context({"attack_surface": self.routes(
+            "App\\Controller\\Legacy\\OldController::run", "App\\Controller\\GoneController")},
+            extra_fm="\nexclude_paths_user:\n  - src/Controller/Legacy")
+        (gap,) = self.by_kind(self.sanity(), "unresolved_entry")
+        self.assertTrue(gap["reason"].startswith("2 entry item(s)"), gap["reason"])
+
+    def test_service_id_is_a_warning_only(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": self.routes(
+            "web_profiler.controller.profiler::panelAction", "web_profiler.controller.profiler::toolbarAction",
+            "error_controller")})
+        res = self.sanity()
+        self.assertEqual(self.entry_warnings(res), [
+            "sanity[entry_files]: 3 route(s) handled by service ids, no file resolved: "
+            "error_controller, web_profiler.controller.profiler",
+        ])
+        self.assertEqual(res.gaps, [])
+
+    def test_empty_handler_and_file_backed_items_are_ignored(self):
+        self.php("src/Keep.php")
+        body = self.routes("") + (
+            "\n  - kind: http_route\n    handler: \"Acme\\\\X::y\"\n    file: vendor/acme/x/X.php"
+            "\n  - kind: cli_command\n    identifier: app:sync")
+        self.context({"attack_surface": body})
+        res = self.sanity()
+        self.assertEqual((self.entry_warnings(res), self.by_kind(res, "unresolved_entry")), ([], []))
+
+    def test_callable_array_handler_is_normalized(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": (
+            "status: ok\nitems:\n  - kind: http_route\n"
+            "    handler: [\"Acme\\\\Monitor\\\\HealthController\", check]\n    file: \"\"")})
+        (gap,) = self.by_kind(self.sanity(), "unresolved_entry")
+        self.assertIn("Acme\\Monitor\\HealthController", gap["reason"])
+
+    def test_sections_without_collected_items_are_skipped(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": self.routes("Acme\\X").replace("status: ok", "status: none")})
+        self.assertEqual(self.entry_warnings(self.sanity()), [])
+
+    def test_authenticators_bag_is_checked(self):
+        self.php("src/Security/ApiAuthenticator.php")
+        self.context({}, bags=(
+            "stack:\n  symfony:\n    authenticators:\n      status: ok\n      items:\n"
+            "        - class: \"Acme\\\\Auth\\\\TokenAuthenticator\"\n          file: \"\"\n"
+            "          origin: security_config\n"
+            "        - class: \"App\\\\Security\\\\ApiAuthenticator\"\n          file: \"\"\n"
+            "          origin: security_config\n"
+            "        - class: app.custom_authenticator\n          file: \"\"\n"
+            "          origin: security_config"))
+        res = self.sanity()
+        (gap,) = self.by_kind(res, "unresolved_entry")
+        self.assertEqual(gap["section_path"], "recon_bags.stack.symfony.authenticators")
+        self.assertIn("1 entry item(s)", gap["reason"])
+        self.assertIn("Acme\\Auth\\TokenAuthenticator", gap["reason"])
+        self.assertIn("sanity[entry_files]: 1 route(s) handled by service ids, no file resolved: "
+                      "app.custom_authenticator", res.warnings)
+
+    def test_one_gap_per_section_one_warning_overall(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": self.routes("Acme\\A")}, bags=(
+            "stack:\n  symfony:\n    authenticators:\n      status: partial\n      reason: x\n"
+            "      items:\n        - class: \"Acme\\\\B\"\n          file: \"\""))
+        res = self.sanity()
+        self.assertEqual([g["section_path"] for g in self.by_kind(res, "unresolved_entry")],
+                         ["attack_surface", "recon_bags.stack.symfony.authenticators"])
+        self.assertEqual(self.entry_warnings(res), [
+            "sanity[entry_files]: 2 entry item(s) without a source file (class not resolved): Acme\\A, Acme\\B",
+        ])
+
+    def test_gaps_file_with_the_new_kind_is_deterministic(self):
+        self.php("src/Keep.php")
+        self.context({"attack_surface": self.routes("Acme\\B", "Acme\\A")})
+        out_a = self.project.parent / "a.json"
+        out_b = self.project.parent / "b.json"
+        vc.write_gaps(out_a, self.sanity().gaps)
+        vc.write_gaps(out_b, self.sanity().gaps)
+        self.assertEqual(out_a.read_bytes(), out_b.read_bytes())
+        (item,) = json.loads(out_a.read_text())["items"]
+        self.assertEqual((item["kind"], item["files"]), ("unresolved_entry", []))
+
+
+class LegacyAppFqnPath(unittest.TestCase):
+    def test_conventional_paths(self):
+        cases = [
+            ("App\\Controller\\HomeController", "symfony", "src/Controller/HomeController.php"),
+            ("App\\Http\\Controllers\\HomeController", "laravel", "app/Http/Controllers/HomeController.php"),
+            ("\\App\\Controller\\HomeController", "symfony", "src/Controller/HomeController.php"),
+            ("App\\Controller\\HomeController::index", "symfony", "src/Controller/HomeController.php"),
+            ("App\\Controller\\HomeController", "unknown", None),
+            ("App\\Controller\\HomeController", "none", None),
+            ("Acme\\Controller\\HomeController", "symfony", None),
+            ("App", "symfony", None),
+            ("App\\\\X", "symfony", None),
+            ("web_profiler.controller.profiler::panelAction", "symfony", None),
+            ("", "symfony", None),
+        ]
+        for fqn, stack, want in cases:
+            with self.subTest(fqn=fqn, stack=stack):
+                self.assertEqual(vc.legacy_app_fqn_path(fqn, stack), want)
+
+
+class SecretsShapeWarnings(_GapFixture, unittest.TestCase):
+    def validate(self, overrides):
+        self.context(overrides)
+        res = vc.validate_context_file(self.review_root / "CONTEXT.md")
+        self.assertTrue(res.ok(), res.errors)
+        return res.warnings
+
+    def test_scalar_section_with_items_warns(self):
+        warnings = self.validate({
+            "secrets": "status: ok\ndata:\n  hardcoded_secrets: []\nsource_files:\n  - .env\n"
+                       "items:\n  - file: .env\n    line: 3",
+            "auth_layer": "status: ok\ndata:\n  firewalls: []\nsource_files: []\nitems: []",
+        })
+        self.assertIn("Section 'secrets': scalar section carries 'items' — "
+                      "move them into data.hardcoded_secrets", warnings)
+        self.assertIn("Section 'auth_layer': scalar section carries 'items' — move them into data",
+                      warnings)
+
+    def test_snippet_in_classified_secrets_warns_once_per_section(self):
+        line = ("Section 'secrets': hardcoded secret entry carries 'snippet' — "
+                "remove it (values must not be copied)")
+        for body in (
+            "status: ok\ndata:\n  hardcoded_secrets:\n    - file: .env\n      line: 3\n"
+            "      snippet: \"APP_SECRET=synthetic\"\n    - file: .env\n      line: 4\n"
+            "      snippet: \"X=y\"\nsource_files:\n  - .env",
+            "status: ok\ndata:\n  dotenv_committed: true\nsource_files:\n  - .env\n"
+            "items:\n  - file: .env\n    snippet: \"APP_SECRET=synthetic\"",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.validate({"secrets": body}).count(line), 1)
+
+    def test_masked_candidates_of_a_pending_section_do_not_warn(self):
+        warnings = self.validate({"secrets": (
+            "status: pending_enrichment\nenrichment_hint: classify\ndata:\n  candidates:\n"
+            "    - file: .env\n      line: 3\n      snippet: \"APP_SECRET=<redacted:9>\"\nsource_files:\n  - .env")})
+        self.assertEqual(warnings, [])
+
+    def test_new_contract_secrets_do_not_warn(self):
+        warnings = self.validate({"secrets": (
+            "status: ok\ndata:\n  hardcoded_secrets:\n    - file: .env\n      line: 3\n"
+            "      key: APP_SECRET\n      is_real_secret: true\n      severity: critical\nsource_files:\n  - .env")})
+        self.assertEqual(warnings, [])
+
+
+class EditFixableWarningMarkers(_GapFixture, unittest.TestCase):
+    """The recon prompt keys its fix step on these markers: every marker must
+    match a warning the validator really emits, through the CLI the agent runs."""
+
+    def test_every_marker_matches_an_emitted_warning(self):
+        self.php("src/Keep.php")
+        (self.project / "composer.json").write_text("{}")
+        self.context({
+            "secrets": "status: ok\ndata:\n  hardcoded_secrets:\n    - file: .env\n      line: 1\n"
+                       "      snippet: \"K=v\"\nsource_files:\n  - .env\nitems: []",
+        })
+        proc = subprocess.run(
+            [sys.executable, str(VALIDATE), "--review-root", str(self.review_root),
+             "--sanity", "--project-root", str(self.project)],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        warnings = [ln[len("WARNING: "):] for ln in proc.stderr.splitlines() if ln.startswith("WARNING: ")]
+        for marker in vc.EDIT_FIXABLE_WARNING_MARKERS:
+            with self.subTest(marker=marker):
+                self.assertTrue(any(marker in w for w in warnings), warnings)
+        fixable = [w for w in warnings if w.startswith(("sanity[files]:", "Section 'secrets':"))]
+        self.assertEqual(len(fixable), 3, warnings)
+        for w in fixable:
+            self.assertTrue(any(m in w for m in vc.EDIT_FIXABLE_WARNING_MARKERS), w)
 
 
 class GapsFileCli(unittest.TestCase):

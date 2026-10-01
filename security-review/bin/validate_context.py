@@ -5,15 +5,20 @@ Validations:
   1. Frontmatter — required keys, types, schema_version=2.
   2. Sections — every required core section present with anchor; valid status
      and shape (list or scalar). recon_bags bag validated against
-     `RECON_BAGS_SCHEMA` of the recipe in `recipe_used`.
+     `RECON_BAGS_SCHEMA` of the recipe in `recipe_used`. A scalar core section
+     carrying `items`, or a classified secret carrying `snippet`, is a WARNING.
   3. Sanity (`--sanity`) — recipe-driven, never fatal: a gap in recon coverage
      is a WARNING on stderr plus a record in the optional `--gaps-out` file
      (`recon_gaps.json`, schema_version 1), which feeds the WGAP follow-up wave.
-       - hallucinated files: declared files that don't exist on disk;
+       - hallucinated files: declared files that don't exist on disk (probe
+         sections per probe, every other section in one `sanity[files]` line);
        - coverage: files matched by a recipe probe glob but missing from the
          section (`ok` sections: more than 5 % missing);
        - extractor_failed / config_uninterpreted sections, and list sections
-         the agent left in pending_enrichment.
+         the agent left in pending_enrichment;
+       - entry items (routes, authenticators) without a file: an unresolved
+         class is an `unresolved_entry` record (no files), a service id only
+         a WARNING.
      `recon_confidence` is display-only and is not checked against anything.
 
 Exit codes:
@@ -277,6 +282,14 @@ CORE_SECTIONS_V2: dict[str, tuple[str, bool]] = {
     "fintech_markers":  (SECTION_TYPE_LIST, True),
     "frontend_assets":  (SECTION_TYPE_LIST, True),
 }
+
+# Substrings of the WARNINGs the recon agent can fix with an Edit of
+# CONTEXT.md; its prompt must name each one.
+EDIT_FIXABLE_WARNING_MARKERS: tuple[str, ...] = (
+    "declared file(s) not on disk",
+    "scalar section carries 'items'",
+    "carries 'snippet'",
+)
 
 # Frontmatter keys required for schema v2.
 V2_FRONTMATTER_REQUIRED = {
@@ -579,6 +592,27 @@ def _validate_core_sections(text: str, res: ValidationResult) -> None:
             res.errors.append(f"Section '{section_id}': cannot parse fenced yaml block")
             continue
         _validate_payload_shape(section_id, expected_type, payload, res)
+        if expected_type == SECTION_TYPE_SCALAR and "items" in payload:
+            target = "data.hardcoded_secrets" if section_id == "secrets" else "data"
+            res.warnings.append(
+                f"Section '{section_id}': scalar section carries 'items' — move them into {target}"
+            )
+        if section_id == "secrets" and _secret_entries_carry_snippet(payload):
+            res.warnings.append(
+                "Section 'secrets': hardcoded secret entry carries 'snippet' — "
+                "remove it (values must not be copied)"
+            )
+
+
+def _secret_entries_carry_snippet(payload: dict) -> bool:
+    """`data.candidates` is left out: the recipe writes masked snippets there
+    as the agent's input."""
+    data = payload.get("data")
+    for entries in (data.get("hardcoded_secrets") if isinstance(data, dict) else None,
+                    payload.get("items")):
+        if isinstance(entries, list) and any(isinstance(e, dict) and "snippet" in e for e in entries):
+            return True
+    return False
 
 
 def _validate_recon_bags(
@@ -1027,6 +1061,59 @@ class _GapFiles:
         return out
 
 
+# ---------------------------------------------------------------------------
+# Entry handlers without a file (shared with plan_waves).
+# ---------------------------------------------------------------------------
+
+_APP_NAMESPACE_ROOTS: dict[str, str] = {
+    "symfony": "src",
+    "laravel": "app",
+}
+
+ENTRY_SECTION_PATHS: tuple[str, ...] = ("attack_surface", "recon_bags.stack.symfony.authenticators")
+_HANDLER_KEYS: tuple[str, ...] = ("controller", "class", "handler", "subscriber")
+_ITEM_FILE_KEYS: tuple[str, ...] = ("file", "path", "template")
+
+
+def _handler_class(raw: object) -> str:
+    """`\\Fqn::method`, `[Fqn, method]` or `Fqn` → `Fqn`; anything else → ""."""
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().split("::", 1)[0].lstrip("\\")
+
+
+def legacy_app_fqn_path(fqn: str, stack: str) -> Optional[str]:
+    """`App\\X\\Y` → `src/X/Y.php` (symfony) or `app/X/Y.php` (laravel).
+
+    The only FQN → path rule: a vendor or other-namespace class has no path a
+    convention could derive, and a stack without an `App\\` root gets none.
+    """
+    root = _APP_NAMESPACE_ROOTS.get(stack)
+    parts = _handler_class(fqn).split("\\")
+    if root is None or len(parts) < 2 or parts[0] != "App" or not all(parts):
+        return None
+    return root + "/" + "/".join(parts[1:]) + ".php"
+
+
+def _item_has_file(item: dict) -> bool:
+    return any(isinstance(item.get(k), str) and item.get(k).strip() for k in _ITEM_FILE_KEYS)
+
+
+def _preview(values: list[str], limit: int) -> str:
+    extra = f" (+{len(values) - limit} more)" if len(values) > limit else ""
+    return ", ".join(values[:limit]) + extra
+
+
+def _declared_file_on_disk(root: Path, rel: str) -> bool:
+    """Existence only — vendor, hidden and excluded files count as present (a
+    recon-resolved `vendor/<pkg>/…` file must not read as missing)."""
+    if rel.startswith("/") or ".." in rel.split("/"):
+        return False
+    return (root / rel).is_file()
+
+
 def _gap(kind: str, path: str, label: str, payload: dict, reason: str, files: set[str], **extra) -> dict:
     item = {
         "kind": kind,
@@ -1038,6 +1125,84 @@ def _gap(kind: str, path: str, label: str, payload: dict, reason: str, files: se
     }
     item.update(extra)
     return item
+
+
+def _check_declared_files(
+    root: Path, payloads: list[tuple[str, dict]], probe_checked: set[tuple[str, str]],
+    res: ValidationResult,
+) -> None:
+    """Every declared file must exist: `items[*].file` of `ok|partial` sections,
+    `source_files` of `ok|partial|pending_enrichment` ones. Files a probe
+    already checked are skipped so a missing one is reported once."""
+    missing: set[tuple[str, str]] = set()
+    for path, payload in payloads:
+        status = payload.get("status")
+        declared: list[str] = []
+        if status in ("ok", "partial"):
+            items = payload.get("items")
+            for it in items if isinstance(items, list) else []:
+                f = it.get("file") if isinstance(it, dict) else None
+                if isinstance(f, str) and f.strip() and (path, f.strip()) not in probe_checked:
+                    declared.append(f.strip())
+        if status in ("ok", "partial", "pending_enrichment"):
+            sf = payload.get("source_files")
+            declared.extend(f.strip() for f in (sf if isinstance(sf, list) else [])
+                            if isinstance(f, str) and f.strip())
+        missing.update((path, f) for f in declared if not _declared_file_on_disk(root, f))
+    if missing:
+        entries = [f"{f} ({path})" for path, f in sorted(missing, key=lambda pf: (pf[1], pf[0]))]
+        res.warnings.append(
+            f"sanity[files]: {len(entries)} declared file(s) not on disk: {_preview(entries, 5)}"
+        )
+
+
+def _check_entry_files(
+    root: Path, payloads: list[tuple[str, dict]], stack: str, user_exclude: tuple[str, ...],
+    res: ValidationResult,
+) -> None:
+    """Entry items (routes, authenticators) the planner cannot route because
+    they carry no file. A file-less `App\\` class whose conventional path exists
+    is routed by the planner and is not a miss; an unresolved class is a WARNING
+    plus an `unresolved_entry` gap, a service id only a WARNING."""
+    unresolved: dict[str, tuple[dict, list[str]]] = {}
+    service_ids: list[str] = []
+    for path, payload in payloads:
+        if path not in ENTRY_SECTION_PATHS or payload.get("status") not in ("ok", "partial"):
+            continue
+        items = payload.get("items")
+        for it in items if isinstance(items, list) else []:
+            if not isinstance(it, dict) or _item_has_file(it):
+                continue
+            handler = next((h for h in (_handler_class(it.get(k)) for k in _HANDLER_KEYS) if h), "")
+            if not handler:
+                continue
+            if "\\" not in handler:
+                service_ids.append(handler)
+                continue
+            legacy = legacy_app_fqn_path(handler, stack)
+            if (legacy is not None and _declared_file_on_disk(root, legacy)
+                    and not _user_excluded(legacy, user_exclude)):
+                continue
+            unresolved.setdefault(path, (payload, []))[1].append(handler)
+    if unresolved:
+        count = sum(len(hs) for _, hs in unresolved.values())
+        handlers = sorted({h for _, hs in unresolved.values() for h in hs})
+        res.warnings.append(
+            f"sanity[entry_files]: {count} entry item(s) without a source file (class not resolved): "
+            f"{_preview(handlers, 5)}"
+        )
+        for path, (payload, hs) in unresolved.items():
+            res.gaps.append(_gap(
+                "unresolved_entry", path, "entry handlers", payload,
+                f"{len(hs)} entry item(s) whose class was not resolved to a source file: "
+                f"{_preview(sorted(set(hs)), 10)}",
+                set(),
+            ))
+    if service_ids:
+        res.warnings.append(
+            f"sanity[entry_files]: {len(service_ids)} route(s) handled by service ids, no file resolved: "
+            f"{_preview(sorted(set(service_ids)), 5)}"
+        )
 
 
 def sanity_check(
@@ -1148,6 +1313,7 @@ def sanity_check(
             label = section_probes[0].label if section_probes else leaf(path)
             res.gaps.append(_gap("uninterpreted", path, label, payload, reason, found))
 
+    probe_checked: set[tuple[str, str]] = set()
     if files is not None:
         for probe in probes:
             payload = payload_by_path.get(probe.section_path)
@@ -1159,6 +1325,7 @@ def sanity_check(
                 continue  # none / pending_enrichment / failed
             declared = declared_of(payload, probe)
             if status in ("ok", "partial"):
+                probe_checked.update((probe.section_path, f) for f in declared)
                 # A declared file must exist on disk however complete the section is.
                 hallucinated = sorted(f for f in declared if not (files.root / f).is_file())
                 if hallucinated:
@@ -1192,6 +1359,12 @@ def sanity_check(
                 missing, declared=len(found) - len(missing), found=len(found),
                 missing_pct=round(100 * len(missing) / len(found), 1),
             ))
+
+        _check_declared_files(files.root, payloads, probe_checked, res)
+        stack = fm.get("stack")
+        framework = stack.get("framework") if isinstance(stack, dict) else None
+        _check_entry_files(files.root, payloads, framework if isinstance(framework, str) else "unknown",
+                           user_exclude, res)
 
     res.gaps.sort(key=lambda g: (g["kind"], g["section_path"], g["label"]))
     return res
