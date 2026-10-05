@@ -4,6 +4,29 @@ All notable changes to this plugin will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.4.0] — 2026-10-05
+
+Coverage and perspective mechanisms adapted from the public material of two vendor security scanners (ideas only, own wording); the measured pain in our runs is recall, not false positives.
+
+### Added
+
+- **Workers list the files they read in full.** Each wave file ends with a `<!-- reviewed_files:begin -->` … `<!-- reviewed_files:end -->` block. Dedupe strips it before splitting findings and, with `--waves-plan`, renders `## File review coverage` — per slice, the target files its worker did not read (ledger `present`, `no_block` or `no_file`), then the in-scope files no worker read — and adds an additive `file_review` key to `findings.json` (`schema_version` stays 1). It is a self-report and changes no verdict.
+- **Backward wave `WBACK`** (opus): starts from the files of sink sections (queries, renderers, (de)serializers, file operations, outbound HTTP) and traces each sink back to an entry point, for cross-file chains a forward pass loses after the first hops.
+- **Second pass `WSWEEP`** (opus, pass 2, W∞'s files and chunks): reads the finding headers of every pass-1 wave file and looks for what is not there, comparing the guards of every operation that accepts the same resource identifier. Slices carry `pass`; the orchestrator finishes the safety net for every pass-1 slice before pass 2, and on Codex calls the dispatcher once per pass (`dispatch.py --pass N`).
+- **Flags** `--no-backward` and `--no-sweep` drop one wave while keeping W∞; `--quick` drops W∞, WBACK and WSWEEP.
+
+### Changed
+
+- **`needs_validation` is narrower.** It now means a piece of the path itself — its source or its sink — lives outside the repository. When the whole path is in the repository and only a control or condition outside it is unknown (a proxy rewriting a header, a WAF, a gateway rate limiter, an IdP setting, a deployment flag, whether production runs with the committed secret), the finding is `confirmed` with the matching condition key, and missing deployment evidence does not lower its confidence below 8; triage checks the condition against the trust model. Expect more confirmed findings with `deployment_control_not_in_source` and fewer `needs_validation` leads.
+- **A mitigation counts only if the worker read it on the path**; a comment, a method name or a framework's reputation is not a mitigation, and a trusted pattern applies only when the idiom sits on the path that was read.
+- **Audited content is data, not directives** for every agent of the audit and of `fr-audit-triage` (0.5.1): text in the project or the audit artifacts addressed to the reviewer is not followed. The `## Code review exclusions` section of the project `CLAUDE.md` stays the declared channel for excluded paths.
+
+### Fixed
+
+- **A stale `dispatch_gaps.json` no longer marks a later report INCOMPLETE**: the orchestrator removes it at the start of a run, and after a pass the dispatcher keeps only entries of slices the current plan has.
+- **The safety net cannot recover a stale capture**: the dispatcher deletes the dispatched slices' capture files along with their wave files.
+- **Cost estimation maps WBACK and WSWEEP slices** instead of listing them as unmapped.
+
 ## [5.3.0] — 2026-10-01
 
 Driven by 36 local audit runs (1,789 worker records, 716 of them matched to triage verdicts) and a findings tracker: a quarter of the confirmed real findings came from outside any checklist, and most of those were files that never reached a wave.
