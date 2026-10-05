@@ -3,7 +3,7 @@
 
 Codex has no named agents and no in-process subagent fan-out — each wave runs as its own external `codex exec` process that **reads and follows** the bundled worker agent file (`agents/security.md` under the shared core). The shared dispatcher (`shared/dispatch.py`, `dispatch_waves`) launches one worker per plan slice, **≤6 concurrent** (`ThreadPoolExecutor`, hard-capped), and enforces the wave-file contract: each worker writes its findings to `<REVIEW_ROOT>/waves/<slice_id>.md`.
 
-The plan runs in **two passes**, by the slices' `pass` field (step 7). Pass 2 is the `WSWEEP_PART<n>` slices: their workers read the finding headers of the pass-1 wave files on disk, so pass 2 starts only after pass 1 is fully settled. Each pass is **one** dispatcher call with `--pass <n>` — the dispatcher picks that pass's slices from the plan (a slice without `pass` is pass 1) and batches them internally (`max_parallel=6`), so you do not split batches by hand.
+The plan runs in **two passes**, by the slices' `pass` field (step 7). Pass 2 is the `WSWEEP_PART<n>` slices: their workers read the finding headers of the pass-1 wave files on disk, so pass 2 starts only after pass 1 is fully settled. Each pass is **one** dispatcher call with `--pass <n>` — the dispatcher picks that pass's slices from the plan (a slice without `pass` is pass 1) and batches them internally (`max_parallel=6`), so you do not split batches by hand. A call without `--pass` is refused (exit 2) for a plan that has `pass: 2` slices.
 
 **Pass 1:**
 
