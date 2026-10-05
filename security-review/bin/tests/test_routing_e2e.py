@@ -177,7 +177,7 @@ class _SymfonyScenario(_RoutingAssertions):
         self.assertIn(APP_AUTHENTICATOR, _targets(self.plan, "W1"))
 
     def test_graphql_resolver_in_w1_w2_and_exploratory(self):
-        for wave_id in ("W1", "W2", "WINF"):
+        for wave_id in ("W1", "W2", "WINF", "WSWEEP"):
             self.assertIn(SYMFONY_RESOLVER, _targets(self.plan, wave_id), wave_id)
 
     def test_framework_core_and_service_id_handlers_routed_nowhere(self):
@@ -250,7 +250,7 @@ class LaravelGraphql(_LaravelScenario, unittest.TestCase):
 
     def test_resolvers_in_w1_w2_and_exploratory(self):
         self.assertEqual(self.gaps, [])
-        for wave_id in ("W1", "W2", "WINF"):
+        for wave_id in ("W1", "W2", "WINF", "WSWEEP"):
             self.assertLessEqual(set(LARAVEL_RESOLVERS), _targets(self.plan, wave_id), wave_id)
 
 

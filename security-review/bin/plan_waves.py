@@ -11,7 +11,7 @@ Usage:
                   [--plugin-root=<path>]
                   [--all-opus]
                   [--scope-glob=<glob>]
-                  [--exploratory]
+                  [--exploratory [--no-backward] [--no-sweep]]
                   [--recon-gaps=<recon_gaps.json>]
                   [--include-vendor] [--include-tests]
                   [--save-plan=<path>]
@@ -21,6 +21,13 @@ Default model assignment is the balanced profile: opus for W1/W2/W6,
 sonnet for W3/W4/W5/W∞; the WGAP follow-up wave (recon gaps) is always
 opus. Pass --all-opus to force any wave whose default_model is opus onto opus (legacy behaviour); W3 is sonnet-only by
 definition (default_model=sonnet) so --all-opus does not promote it.
+
+With --exploratory the plan also carries, after the focused waves, W∞ and
+WGAP: WBACK (backward wave, opus: sink-section files, traced from the
+dangerous call to its entry point; --no-backward drops it) and WSWEEP (second
+pass, opus: W∞'s files and chunking, looks for what pass 1 missed; --no-sweep
+drops it). Every slice carries "pass": 1, except WSWEEP slices with 2.
+--all-opus does not change either.
 
 Plan output (stdout, JSON):
     [
@@ -33,7 +40,8 @@ Plan output (stdout, JSON):
         "entry_points_in_scope": [...],
         "target_files": [...],
         "model": "opus",
-        "mode": "project"
+        "mode": "project",
+        "pass": 1
       },
       ...
     ]
@@ -47,7 +55,7 @@ import json
 import math
 import re
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Literal, Optional
 
@@ -431,6 +439,20 @@ def _wgap_spec() -> WaveSpec:
 
 
 EXPLORATORY_WAVE = _winf_spec()
+
+# Sink-side files only: WBACK walks from the dangerous call back to the entry
+# point. Neither wave below is in WAVES (_union_spec iterates WAVES).
+BACKWARD_SINK_SECTIONS: tuple[str, ...] = (
+    "data_access", "output_renderers", "serialization",
+    "file_operations", "http_clients",
+)
+BACKWARD_WAVE = replace(
+    _union_spec("WBACK", balanced_model="opus", trigger="flag"),
+    relevant_section_paths=BACKWARD_SINK_SECTIONS,
+    relevant_concepts=("output_renderers", "serialization"),
+)
+# Second pass over W∞'s files; slices run in pass 2.
+SWEEP_WAVE = _union_spec("WSWEEP", balanced_model="opus", trigger="flag")
 
 # Recon left these files uninterpreted; the worker has to discover entry
 # points and trust boundaries itself, hence opus regardless of --all-opus.
@@ -1059,7 +1081,10 @@ def build_plan(
     include_vendor: bool = False,
     include_tests: bool = False,
     recon_gaps: Optional[list[dict[str, Any]]] = None,
+    backward: bool = True,
+    sweep: bool = True,
 ) -> list[dict[str, Any]]:
+    """`backward` / `sweep` matter only with `exploratory`."""
     plan: list[dict[str, Any]] = []
     stack = ctx.stack
 
@@ -1091,7 +1116,14 @@ def build_plan(
                 "target_files": chunk,
                 "model": model,
                 "mode": "project",
+                "pass": 1,
             })
+
+    focused_eps: set[str] = set()
+    for s in plan:
+        focused_eps.update(s.get("entry_points_in_scope", []))
+    winf_files: list[str] = []
+    winf_chunks: list[list[str]] = []
 
     if exploratory:
         wave = EXPLORATORY_WAVE
@@ -1106,16 +1138,14 @@ def build_plan(
         own = set(collect_entry_points(
             wave.entry_point_section_paths, wave.entry_point_kinds, ctx,
         ))
-        focused: set[str] = set()
-        for s in plan:
-            focused.update(s.get("entry_points_in_scope", []))
-        all_eps = sorted(own | focused)
+        all_eps = sorted(own | focused_eps)
         # Exploratory loads the union of all themes' checklists.
         checklists = resolve_checklists(wave.themes, ctx.resolution_context, plugin_root)
 
         # target_files=[] is a valid signal: exploratory ranges over context
         # via `relevant_section_paths`.
         chunks = split_files(files, model, limit_override=WINF_SPLIT) or [[]]
+        winf_files, winf_chunks = files, chunks
         for idx, chunk in enumerate(chunks, start=1):
             plan.append({
                 "slice_id": f"WINF_PART{idx}",
@@ -1127,6 +1157,7 @@ def build_plan(
                 "target_files": chunk,
                 "model": model,
                 "mode": "project",
+                "pass": 1,
             })
 
     if recon_gaps:
@@ -1151,7 +1182,55 @@ def build_plan(
                     "target_files": chunk,
                     "model": wave.balanced_model,
                     "mode": "project",
+                    "pass": 1,
                 })
+
+    if exploratory and backward:
+        wave = BACKWARD_WAVE
+        files = _wave_target_files(
+            wave, ctx,
+            scope_glob=scope_glob,
+            include_vendor=include_vendor,
+            include_tests=include_tests,
+        )
+        if files:
+            own = set(collect_entry_points(
+                wave.entry_point_section_paths, wave.entry_point_kinds, ctx,
+            ))
+            checklists = resolve_checklists(wave.themes, ctx.resolution_context, plugin_root)
+            for idx, chunk in enumerate(split_files(files, wave.balanced_model), start=1):
+                plan.append({
+                    "slice_id": f"{wave.wave_id}_PART{idx}",
+                    "wave_id": wave.wave_id,
+                    "themes": list(wave.themes),
+                    "checklists": checklists,
+                    "relevant_section_paths": resolved_section_paths(wave, stack),
+                    "entry_points_in_scope": sorted(own | focused_eps),
+                    "target_files": chunk,
+                    "model": wave.balanced_model,
+                    "mode": "project",
+                    "pass": 1,
+                })
+
+    if exploratory and sweep:
+        wave = SWEEP_WAVE
+        own = set(collect_entry_points(
+            wave.entry_point_section_paths, wave.entry_point_kinds, ctx,
+        ))
+        checklists = resolve_checklists(wave.themes, ctx.resolution_context, plugin_root)
+        for idx, chunk in enumerate(winf_chunks, start=1):
+            plan.append({
+                "slice_id": f"{wave.wave_id}_PART{idx}",
+                "wave_id": wave.wave_id,
+                "themes": list(wave.themes),
+                "checklists": checklists,
+                "relevant_section_paths": resolved_section_paths(wave, stack),
+                "entry_points_in_scope": sorted(own | focused_eps),
+                "target_files": chunk,
+                "model": wave.balanced_model,
+                "mode": "project",
+                "pass": 2,
+            })
 
     return plan
 
@@ -1199,7 +1278,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Use default_model (opus) for waves whose default differs from "
              "balanced. W3 stays sonnet by definition.",
     )
-    parser.add_argument("--exploratory", action="store_true", help="Append W∞ exploratory wave")
+    parser.add_argument(
+        "--exploratory", action="store_true",
+        help="Append the exploratory waves: W∞ (cross-layer chains), WBACK "
+             "(backward from sinks) and WSWEEP (pass 2, finds what pass 1 missed)")
+    parser.add_argument("--no-backward", action="store_true",
+                        help="With --exploratory: skip the WBACK wave")
+    parser.add_argument("--no-sweep", action="store_true",
+                        help="With --exploratory: skip the WSWEEP wave")
     parser.add_argument("--scope-glob", type=str, default=None,
                         help="Glob to restrict target files")
     parser.add_argument(
@@ -1261,6 +1347,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         include_vendor=args.include_vendor,
         include_tests=args.include_tests,
         recon_gaps=recon_gaps,
+        backward=not args.no_backward,
+        sweep=not args.no_sweep,
     )
 
     if args.save_plan is not None:

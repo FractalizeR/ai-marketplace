@@ -2626,9 +2626,9 @@ class ErrorHandlerRoutingTests(unittest.TestCase):
         finally:
             p.unlink()
         files = _files_by_wave(plan)
-        self.assertEqual(set(files), {"W1", "W2", "W3", "W4", "W5", "W6", "WINF"})
+        self.assertEqual(set(files), {"W1", "W2", "W3", "W4", "W5", "W6", "WINF", "WBACK", "WSWEEP"})
         target = "vendor/acme/error-bundle/src/Controller/ErrorController.php"
-        for wave in ("W1", "W3", "WINF"):
+        for wave in ("W1", "W3", "WINF", "WSWEEP"):
             self.assertIn(target, files[wave], wave)
         for wave in ("W2", "W4", "W5", "W6"):
             self.assertNotIn(target, files[wave], wave)
@@ -2655,7 +2655,7 @@ class NewBagRoutingTests(unittest.TestCase):
                 """)
                 waves = self._waves_with(f"{root}/GraphQL/Query/OrderQuery.php",
                                          framework=stack, recipe=stack, recon_bags=bag)
-                self.assertEqual(waves, {"W1", "W2", "WINF"})
+                self.assertEqual(waves, {"W1", "W2", "WINF", "WSWEEP"})
 
     def test_many_resolvers_autosplit_on_opus(self):
         items = "\n".join(
@@ -2694,13 +2694,13 @@ class NewBagRoutingTests(unittest.TestCase):
         for target in ("src/Security/ApiTokenAuthenticator.php",
                        "vendor/acme/security-bundle/src/Authenticator/HeaderAuthenticator.php"):
             with self.subTest(target=target):
-                self.assertEqual(self._waves_with(target, recon_bags=bag), {"W1", "WINF"})
+                self.assertEqual(self._waves_with(target, recon_bags=bag), {"W1", "WINF", "WSWEEP"})
 
     def test_previously_unrouted_bags(self):
         cases = (
-            ("symfony", "serializer_groups", "src/Dto/OrderView.php", {"W4", "WINF"}),
-            ("symfony", "doctrine_listeners", "src/EventListener/AuditListener.php", {"W4", "WINF"}),
-            ("laravel", "service_providers", "app/Providers/AuthServiceProvider.php", {"W1", "WINF"}),
+            ("symfony", "serializer_groups", "src/Dto/OrderView.php", {"W4", "WINF", "WBACK", "WSWEEP"}),
+            ("symfony", "doctrine_listeners", "src/EventListener/AuditListener.php", {"W4", "WINF", "WSWEEP"}),
+            ("laravel", "service_providers", "app/Providers/AuthServiceProvider.php", {"W1", "WINF", "WSWEEP"}),
         )
         for stack, key, target, expected in cases:
             with self.subTest(bag=key):
@@ -2708,6 +2708,187 @@ class NewBagRoutingTests(unittest.TestCase):
                 self.assertEqual(
                     self._waves_with(target, framework=stack, recipe=stack, recon_bags=bag), expected,
                 )
+
+
+# ---------------------------------------------------------------------------
+# WBACK / WSWEEP (exploratory second perspective and second pass).
+# ---------------------------------------------------------------------------
+
+_SINK_SECTIONS = {
+    "data_access": "status: ok\nitems:\n  - kind: raw_sql\n    file: src/Repo/OrderRepo.php",
+    "output_renderers": "status: ok\nitems:\n  - kind: template\n    file: templates/home.html.twig",
+    "serialization": "status: ok\nitems:\n  - kind: unserialize\n    file: src/Cache/Store.php",
+    "file_operations": "status: ok\nitems:\n  - kind: file_op\n    file: src/Service/Upload.php",
+    "http_clients": "status: ok\nitems:\n  - kind: http_client\n    file: src/Client/Fetch.php",
+}
+_NO_SINKS = {name: "status: none" for name in _SINK_SECTIONS}
+
+
+def _plan_for(sections: dict[str, str], **kwargs) -> list[dict]:
+    p = _build_context(**sections)
+    try:
+        return pw.build_plan(pw.parse_context(p), plugin_root=PLUGIN_ROOT, **kwargs)
+    finally:
+        p.unlink()
+
+
+def _wave_ids(plan: list[dict]) -> list[str]:
+    out: list[str] = []
+    for s in plan:
+        if s["wave_id"] not in out:
+            out.append(s["wave_id"])
+    return out
+
+
+class BackwardAndSweepWaveTests(unittest.TestCase):
+    def test_not_in_waves_table(self):
+        ids = {w.wave_id for w in pw.WAVES}
+        self.assertFalse(ids & {"WBACK", "WSWEEP"})
+
+    def test_absent_without_exploratory(self):
+        plan = _plan_for(_SINK_SECTIONS)
+        self.assertFalse({"WBACK", "WSWEEP"} & {s["wave_id"] for s in plan})
+
+    def test_both_present_with_exploratory_on_opus(self):
+        for all_opus in (False, True):
+            with self.subTest(all_opus=all_opus):
+                plan = _plan_for(_SINK_SECTIONS, exploratory=True, all_opus=all_opus)
+                for wave in ("WBACK", "WSWEEP"):
+                    sl = [s for s in plan if s["wave_id"] == wave]
+                    self.assertTrue(sl, wave)
+                    self.assertEqual({s["model"] for s in sl}, {"opus"})
+
+    def test_flags_disable_each_separately(self):
+        base = {s["wave_id"] for s in _plan_for(_SINK_SECTIONS, exploratory=True)}
+        self.assertLessEqual({"WINF", "WBACK", "WSWEEP"}, base)
+        no_back = {s["wave_id"] for s in _plan_for(_SINK_SECTIONS, exploratory=True, backward=False)}
+        self.assertEqual(base - no_back, {"WBACK"})
+        no_sweep = {s["wave_id"] for s in _plan_for(_SINK_SECTIONS, exploratory=True, sweep=False)}
+        self.assertEqual(base - no_sweep, {"WSWEEP"})
+        neither = {s["wave_id"] for s in _plan_for(_SINK_SECTIONS, exploratory=True,
+                                                   backward=False, sweep=False)}
+        self.assertEqual(base - neither, {"WBACK", "WSWEEP"})
+
+    def test_cli_flags(self):
+        p = _build_context(**_SINK_SECTIONS)
+        try:
+            def waves(*extra: str) -> set[str]:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = pw.main([str(p), f"--plugin-root={PLUGIN_ROOT}", "--exploratory", *extra])
+                self.assertEqual(rc, 0)
+                return {s["wave_id"] for s in json.loads(buf.getvalue())}
+            self.assertLessEqual({"WBACK", "WSWEEP"}, waves())
+            self.assertNotIn("WBACK", waves("--no-backward"))
+            self.assertIn("WSWEEP", waves("--no-backward"))
+            self.assertNotIn("WSWEEP", waves("--no-sweep"))
+            self.assertIn("WBACK", waves("--no-sweep"))
+        finally:
+            p.unlink()
+
+    def test_wback_takes_only_sink_sections(self):
+        sections = dict(_SINK_SECTIONS)
+        sections["attack_surface"] = (
+            "status: ok\nitems:\n  - kind: http_route\n    file: src/Controller/Home.php\n    identifier: r"
+        )
+        sections["fintech_markers"] = "status: ok\nitems:\n  - kind: fintech\n    file: src/Payment/Ledger.php"
+        plan = _plan_for(sections, exploratory=True)
+        back = _files_by_wave(plan)["WBACK"]
+        self.assertEqual(back, {
+            "src/Repo/OrderRepo.php", "templates/home.html.twig", "src/Cache/Store.php",
+            "src/Service/Upload.php", "src/Client/Fetch.php",
+        })
+        self.assertIn("src/Controller/Home.php", _files_by_wave(plan)["WINF"])
+
+    def test_wback_follows_concept_bags(self):
+        bag = _bag("symfony", "serializer_groups", "status: ok\nitems:\n  - file: src/Dto/OrderView.php")
+        plan = _plan_for({**_NO_SINKS, "recon_bags": bag}, exploratory=True)
+        self.assertEqual(_files_by_wave(plan)["WBACK"], {"src/Dto/OrderView.php"})
+
+    def test_no_sink_files_no_wback(self):
+        plan = _plan_for(_NO_SINKS, exploratory=True)
+        ids = {s["wave_id"] for s in plan}
+        self.assertNotIn("WBACK", ids)
+        self.assertIn("WSWEEP", ids)
+
+    def test_wback_themes_union_and_entry_points(self):
+        sections = {**_SINK_SECTIONS, "attack_surface": (
+            "status: ok\nitems:\n  - kind: http_route\n    file: src/Controller/Home.php\n    identifier: r1"
+        )}
+        plan = _plan_for(sections, exploratory=True)
+        back = next(s for s in plan if s["wave_id"] == "WBACK")
+        winf = next(s for s in plan if s["wave_id"] == "WINF")
+        self.assertEqual({t for w in pw.WAVES for t in w.themes}, set(back["themes"]))
+        self.assertEqual(back["themes"], winf["themes"])
+        self.assertEqual(back["entry_points_in_scope"], winf["entry_points_in_scope"])
+        self.assertIn("r1", back["entry_points_in_scope"])
+
+    def test_wback_splits_on_opus_limit(self):
+        items = "\n".join(
+            f"  - kind: raw_sql\n    file: src/Repo/R{i:03d}.php" for i in range(120)
+        )
+        plan = _plan_for({**_NO_SINKS, "data_access": f"status: ok\nitems:\n{items}"}, exploratory=True)
+        back = [s for s in plan if s["wave_id"] == "WBACK"]
+        self.assertEqual([s["slice_id"] for s in back], ["WBACK_PART1", "WBACK_PART2", "WBACK_PART3"])
+        self.assertTrue(all(len(s["target_files"]) <= pw.OPUS_SPLIT for s in back))
+        self.assertEqual(sum(len(s["target_files"]) for s in back), 120)
+
+    def test_wsweep_mirrors_winf_parts(self):
+        items = "\n".join(
+            f"  - kind: http_route\n    file: src/Controller/C{i}.php\n    identifier: r{i}"
+            for i in range(197)
+        )
+        plan = _plan_for({"attack_surface": f"status: ok\nitems:\n{items}"}, exploratory=True)
+        winf = [s for s in plan if s["wave_id"] == "WINF"]
+        sweep = [s for s in plan if s["wave_id"] == "WSWEEP"]
+        self.assertGreater(len(winf), 1)
+        self.assertEqual([s["target_files"] for s in sweep], [s["target_files"] for s in winf])
+        self.assertEqual([s["slice_id"] for s in sweep],
+                         [f"WSWEEP_PART{i}" for i in range(1, len(winf) + 1)])
+        self.assertEqual({s["model"] for s in sweep}, {"opus"})
+        self.assertEqual({s["model"] for s in winf}, {"sonnet"})
+        self.assertEqual(sweep[0]["entry_points_in_scope"], winf[0]["entry_points_in_scope"])
+
+    def test_wsweep_empty_winf_gives_one_empty_slice(self):
+        p = _build_context()
+        try:
+            ctx = pw.parse_context(p)
+            plan = pw.build_plan(ctx, plugin_root=PLUGIN_ROOT, exploratory=True,
+                                 scope_glob="nothing/matches/**")
+        finally:
+            p.unlink()
+        winf = [s for s in plan if s["wave_id"] == "WINF"]
+        sweep = [s for s in plan if s["wave_id"] == "WSWEEP"]
+        self.assertEqual([s["target_files"] for s in winf], [[]])
+        self.assertEqual([s["target_files"] for s in sweep], [[]])
+        self.assertFalse([s for s in plan if s["wave_id"] == "WBACK"])
+
+    def test_pass_field_on_every_slice(self):
+        plan = _plan_for({**_ALL_WAVES_TRIGGERS, **_SINK_SECTIONS}, exploratory=True,
+                         recon_gaps=[_gaps_item("a", ["src/Gap.php"])])
+        self.assertTrue({"WGAP", "WBACK", "WSWEEP", "WINF"} <= {s["wave_id"] for s in plan})
+        for s in plan:
+            self.assertEqual(s["pass"], 2 if s["wave_id"] == "WSWEEP" else 1, s["slice_id"])
+
+    def test_slice_order(self):
+        plan = _plan_for({**_ALL_WAVES_TRIGGERS, **_SINK_SECTIONS}, exploratory=True,
+                         recon_gaps=[_gaps_item("a", ["src/Gap.php"])])
+        order = _wave_ids(plan)
+        self.assertEqual(order[-4:], ["WINF", "WGAP", "WBACK", "WSWEEP"])
+        # slices of a wave are contiguous
+        self.assertEqual(len(order), len({s["wave_id"] for s in plan}))
+
+    def test_scope_glob_narrows_both(self):
+        plan = _plan_for(_SINK_SECTIONS, exploratory=True, scope_glob="src/Repo/*")
+        self.assertEqual(_files_by_wave(plan)["WBACK"], {"src/Repo/OrderRepo.php"})
+        self.assertEqual(_files_by_wave(plan)["WSWEEP"], _files_by_wave(plan)["WINF"])
+        self.assertLessEqual(_files_by_wave(plan)["WSWEEP"], {"src/Repo/OrderRepo.php"})
+
+    def test_wgap_ignores_wback_files(self):
+        plan = _plan_for(_SINK_SECTIONS, exploratory=True,
+                         recon_gaps=[_gaps_item("a", ["src/Repo/OrderRepo.php", "src/Gap.php"])])
+        gap = _files_by_wave(plan).get("WGAP", set())
+        self.assertEqual(gap, {"src/Gap.php"})
 
 
 class BagRoutingStructureTests(unittest.TestCase):
