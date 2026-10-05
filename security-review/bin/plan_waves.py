@@ -1212,7 +1212,8 @@ def build_plan(
                     "pass": 1,
                 })
 
-    if exploratory and sweep:
+    # An empty scoped W∞ must not spawn a sweep ranging over all entry points.
+    if exploratory and sweep and not (scope_glob and not winf_files):
         wave = SWEEP_WAVE
         own = set(collect_entry_points(
             wave.entry_point_section_paths, wave.entry_point_kinds, ctx,

@@ -521,6 +521,13 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
               file=sys.stderr)
         return 2
 
+    if args.pass_no is None and any(
+        isinstance(s, Mapping) and s.get("pass", 1) == 2 for s in plan
+    ):
+        print("Error: plan has pass-2 slices; dispatch --pass 1, run the safety net, "
+              "then --pass 2", file=sys.stderr)
+        return 2
+
     full_ids = {s["slice_id"] for s in plan}
     if args.pass_no is not None:
         plan = [s for s in plan if s.get("pass", 1) == args.pass_no]

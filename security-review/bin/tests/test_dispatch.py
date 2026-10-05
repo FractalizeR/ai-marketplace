@@ -605,11 +605,24 @@ class PassDispatchTests(unittest.TestCase):
             self.assertEqual(ran, ["WSWEEP_PART1"])
 
     def test_without_pass_runs_whole_plan(self):
-        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        plan = [self._slice("W1_PART1"), self._slice("W2_PART1", 1)]
         with tempfile.TemporaryDirectory() as d:
             ran = []
-            self._run(d, plan, Path(d) / "review", ran=ran)
-            self.assertEqual(sorted(ran), ["W1_PART1", "WSWEEP_PART1"])
+            self.assertEqual(self._run(d, plan, Path(d) / "review", ran=ran), 0)
+            self.assertEqual(sorted(ran), ["W1_PART1", "W2_PART1"])
+
+    def test_without_pass_refuses_plan_with_pass2_slices(self):
+        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            stale = review / "waves" / "W1_PART1.md"
+            stale.parent.mkdir(parents=True)
+            stale.write_text("old", encoding="utf-8")
+            ran = []
+            self.assertEqual(self._run(d, plan, review, ran=ran), 2)
+            self.assertEqual(ran, [])
+            self.assertEqual(stale.read_text(encoding="utf-8"), "old")
+            self.assertIsNone(self._gaps(review))
 
     def test_pass2_gap_keeps_pass1_gap(self):
         plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
@@ -644,11 +657,14 @@ class PassDispatchTests(unittest.TestCase):
         quick = [self._slice("W1_PART1")]
         with tempfile.TemporaryDirectory() as d:
             review = Path(d) / "review"
-            self.assertEqual(self._run(d, full, review, success={"W1_PART1"}), 1)
+            self.assertEqual(self._run(d, full, review, extra=["--pass", "1"],
+                                       success={"W1_PART1"}), 0)
+            self.assertEqual(self._run(d, full, review, extra=["--pass", "2"],
+                                       success={"W1_PART1"}), 1)
             self.assertEqual([g["slice_id"] for g in self._gaps(review)], ["WSWEEP_PART1"])
-            self.assertEqual(self._run(d, quick, review, extra=["--pass", "1"]), 0)
+            self.assertEqual(self._run(d, quick, review), 0)
             self.assertIsNone(self._gaps(review))
-            self._run(d, full, review, success={"W1_PART1"})
+            self._run(d, full, review, extra=["--pass", "2"], success={"W1_PART1"})
             self.assertEqual(self._run(d, quick, review, extra=["--pass", "2"]), 0)
             self.assertIsNone(self._gaps(review))
 

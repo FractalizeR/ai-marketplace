@@ -2853,14 +2853,24 @@ class BackwardAndSweepWaveTests(unittest.TestCase):
         p = _build_context()
         try:
             ctx = pw.parse_context(p)
-            plan = pw.build_plan(ctx, plugin_root=PLUGIN_ROOT, exploratory=True,
-                                 scope_glob="nothing/matches/**")
+            with mock.patch.object(pw, "_wave_target_files", return_value=[]):
+                plan = pw.build_plan(ctx, plugin_root=PLUGIN_ROOT, exploratory=True)
         finally:
             p.unlink()
         winf = [s for s in plan if s["wave_id"] == "WINF"]
         sweep = [s for s in plan if s["wave_id"] == "WSWEEP"]
         self.assertEqual([s["target_files"] for s in winf], [[]])
         self.assertEqual([s["target_files"] for s in sweep], [[]])
+
+    def test_no_wsweep_when_scope_glob_leaves_winf_empty(self):
+        p = _build_context()
+        try:
+            ctx = pw.parse_context(p)
+            plan = pw.build_plan(ctx, plugin_root=PLUGIN_ROOT, exploratory=True,
+                                 scope_glob="nothing/matches/**")
+        finally:
+            p.unlink()
+        self.assertFalse([s for s in plan if s["wave_id"] == "WSWEEP"])
         self.assertFalse([s for s in plan if s["wave_id"] == "WBACK"])
 
     def test_pass_field_on_every_slice(self):
