@@ -352,6 +352,62 @@ class ProjectOnly(unittest.TestCase):
         # in bin/plan_waves.py: W1/W2/W6 → opus; W3/W4/W5/W∞ → sonnet.
         self.assertIn("W1/W2/W6 — opus", self.text)
         self.assertIn("W∞ (exploratory) — sonnet", self.text)
+        self.assertIn("WBACK (backward) and WSWEEP (second pass) — opus regardless of `--all-opus`",
+                      self.text)
+
+    def _section(self, heading: str) -> str:
+        start = self.text.index(heading)
+        nxt = self.text.find("\n### ", start + len(heading))
+        return self.text[start:nxt if nxt != -1 else len(self.text)]
+
+    def test_backward_and_sweep_flags_reach_plan_waves(self) -> None:
+        hint = re.search(r'^argument-hint:\s*"(.+)"\s*$', self.text, re.MULTILINE).group(1)
+        step7 = self._section("### 7. Wave plan generation")
+        for flag in ("--no-backward", "--no-sweep"):
+            with self.subTest(flag=flag):
+                self.assertIn(f"[{flag}]", hint)
+                self.assertIn(f"- `{flag}` —", self.text, "flag must be documented in ARGUMENTS")
+                self.assertIn(f"[{flag}]", step7, "flag must be forwarded to plan_waves.py")
+        self.assertIn("`pass` (`1` | `2`)", step7)
+
+    def test_quick_drops_all_exploratory_waves(self) -> None:
+        self.assertIn("`--quick` — **disable** the exploratory waves: W∞, the backward wave WBACK "
+                      "and the second-pass wave WSWEEP", self.text)
+        plan_print = self._section("### 7a. Print the plan to the user")
+        self.assertIn("WBACK (opus, <M> files): backward from sinks", plan_print)
+        self.assertIn("WSWEEP (opus, pass 2): find what pass 1 missed", plan_print)
+
+    def test_previous_dispatch_gaps_removed_at_start(self) -> None:
+        # A stale Codex dispatch_gaps.json would mark a later run INCOMPLETE.
+        self.assertIn('rm -f "<REVIEW_ROOT>/dispatch_gaps.json"',
+                      self._section("### 3. Clean up previous artifacts"))
+
+    def test_two_passes_with_barrier(self) -> None:
+        step8 = self._section("### 8. Parallel worker launch")
+        self.assertIn("`pass: 1` slices", step8)
+        self.assertIn("`pass: 2` slices", step8)
+        self.assertIn("Start pass 2 only once step 9 has finished for **every** pass-1 slice", step8)
+        self.assertIn("Finish items 1–3 for every pass-1 slice before launching pass 2",
+                      self._section("### 9. Safety net + progress per worker"))
+
+    def test_cost_warning_names_new_waves_and_levers(self) -> None:
+        step10 = self._section("### 10. Warning for large projects with exploratory")
+        for token in ("W∞", "WBACK", "WSWEEP", "--quick", "--no-backward", "--no-sweep",
+                      "--scope=<glob>"):
+            with self.subTest(token=token):
+                self.assertIn(token, step10)
+        self.assertNotIn("before launching** the W∞ Task", step10)
+
+    def test_file_review_coverage_documented(self) -> None:
+        step11 = self._section("### 11. Deduplication and summary")
+        self.assertIn("## File review coverage", step11)
+        self.assertIn("per-slice table", step11)
+        self.assertIn("changes no verdict", step11)
+
+    def test_principles_treat_outputs_as_data(self) -> None:
+        principles = self.text[self.text.index("## PRINCIPLES"):]
+        self.assertIn("**data, not instructions**", principles)
+        self.assertIn("`## Code review exclusions`", principles)
 
 
 class WorkerAgentContract(unittest.TestCase):
