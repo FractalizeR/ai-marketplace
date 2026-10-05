@@ -96,8 +96,10 @@ A worker finding is not only "reportable" or "silently dropped" — three verdic
 | verdict | severity | when |
 | --- | --- | --- |
 | `confirmed` | Medium/High/Critical | as today — the quality gate applies |
-| `needs_validation` | **forbidden** | the code path is traced, but the deciding fact lives outside the repo (proxy config, IdP setting, a real value only known in prod) |
+| `needs_validation` | **forbidden** | the code path is traced, but a piece of the path itself — its source or its sink — lives outside the repo (a queue consumed by a service not in this repository, a template rendered by an external service, a handler wired by configuration the repository lacks) |
 | `hardening` | **forbidden** | an observation with no affected principal or resource |
+
+A control or condition outside the repo — an ingress or proxy rewriting a header, a WAF, a gateway rate limiter, an IdP setting, a deployment flag, whether production runs with the committed secret — is not a piece of the path: the finding is `confirmed` with the matching condition key (`deployment_control_not_in_source`, `internal_network_only`, …), and missing deployment evidence does not lower its confidence below 8. See `agents/security.md` → "VERDICT BUCKETS".
 
 `needs_validation` and `hardening` never carry `severity`/`confidence` — this is a hard constraint, not an omission. The confidence gate (≥ 8) applies only to `confirmed`. Severity does not separate `confirmed` from `hardening`: a real finding with a victim is `confirmed` at Medium or higher, and `hardening` is the absence of a victim — so it never carries `needs_trusted_integration_compromise`, `internal_network_only`, `admin_only`, `deployment_control_not_in_source` or an `other:` key naming such a precondition. `HARD EXCLUSIONS` and `TRUSTED PATTERNS` (see `agents/security.md`) stay hard filters and do **not** move into `hardening` — an excluded/trusted pattern is still not reported at all.
 

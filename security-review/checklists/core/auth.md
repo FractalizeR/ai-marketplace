@@ -119,7 +119,7 @@ Typical pattern of internal firewalls / service-to-service auth: handler accepts
 
 ## Throttling / rate limiting (absence of defense is also a finding)
 
-"There is no defensive code" — report it, not only "defensive code is vulnerable". sink_kind `rate_limit_missing` for every item below (not `missing_authz`). Report a concrete code-visible defect, not a threshold opinion. The limit may live outside the repository (WAF, reverse-proxy `limit_req`, API gateway): when no limiter exists in code and only the deployment can tell whether one exists upstream, report `needs_validation`, not `confirmed`.
+"There is no defensive code" — report it, not only "defensive code is vulnerable". sink_kind `rate_limit_missing` for every item below (not `missing_authz`). Report a concrete code-visible defect, not a threshold opinion. The limit may live outside the repository (WAF, reverse-proxy `limit_req`, API gateway): when no limiter exists in code, report `confirmed` with `condition_keys: deployment_control_not_in_source` — an upstream limiter you cannot read does not count, and whether one exists is checked at triage.
 
 - **No throttling on login endpoint** (form_login / json_login / any password-based login, including a separate admin / staff login) → brute-force / password spray. **confidence ≥ 8** for `rate_limit_missing`.
 - **No attempt limit on a guessable secret:** OTP / SMS / e-mail confirmation code, password-reset token of low entropy, PIN — verification endpoint with no per-code or per-account attempt counter.
