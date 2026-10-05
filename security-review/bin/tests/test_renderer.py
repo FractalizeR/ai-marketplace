@@ -1234,3 +1234,36 @@ class AttachedResolutionAnnotationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NeedsValidationBoundaryTextTests(unittest.TestCase):
+    def test_intro_names_source_or_sink_outside_the_repository(self):
+        from dedupe.renderer import _render_needs_validation_section
+        nv = NeedsValidation(sink_file="src/A.php", sink_line=1, source_file="W1.md", slice_id="W1")
+        text = "\n".join(_render_needs_validation_section([nv]))
+        self.assertIn("its source or its sink", text)
+        self.assertIn("outside the repository", text)
+        self.assertNotIn("decisive fact", text)
+
+
+class FileReviewSectionTests(unittest.TestCase):
+    def _review(self, **kw):
+        from dedupe.file_review import FileReview, SliceReview
+        return FileReview(
+            slices=[SliceReview("W1_PART1", "present", 3, ["a.php"]), SliceReview("W2_PART1", "no_file", 2)],
+            in_scope_count=5, **kw,
+        )
+
+    def test_section_follows_coverage_gaps(self):
+        text = render_report(
+            [], [], coverage_gaps=["gap"], file_review=self._review(never_reviewed=["a.php"]),
+        )
+        self.assertLess(text.index("## Coverage Gaps"), text.index("## File review coverage"))
+        self.assertIn("| W1_PART1 | 3 | 1 | present |", text)
+        self.assertIn("| W2_PART1 | 2 | n/a | no_file |", text)
+        self.assertLess(text.index("| W1_PART1"), text.index("Read by no worker"))
+
+    def test_no_section_without_review_or_slices(self):
+        from dedupe.file_review import FileReview
+        self.assertNotIn("File review coverage", render_report([], []))
+        self.assertNotIn("File review coverage", render_report([], [], file_review=FileReview()))

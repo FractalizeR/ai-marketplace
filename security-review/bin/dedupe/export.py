@@ -141,6 +141,7 @@ def build_findings_export(
     unmatched_needs_validation: list[NeedsValidation],
     unmatched_hardening: list[HardeningNote],
     run_info=None,
+    file_review=None,
 ) -> dict:
     """Build the `findings.json` payload as a plain dict (json-serializable).
 
@@ -186,6 +187,9 @@ def build_findings_export(
     payload["confirmed"] = confirmed
     payload["needs_validation"] = needs_validation
     payload["hardening"] = hardening
+    # Additive like `run`: present only when a waves plan was given.
+    if file_review is not None:
+        payload["file_review"] = file_review.as_dict()
     return payload
 
 
@@ -196,13 +200,15 @@ def write_findings_json(
     unmatched_needs_validation: list[NeedsValidation],
     unmatched_hardening: list[HardeningNote],
     run_info=None,
+    file_review=None,
 ) -> Path:
     """Write the public contract to `<review_root>/findings.json` and return
     its path. Overwrites unconditionally, same idempotency convention as
     `recon_inventory.py`/`dedupe_findings.py`'s other outputs (CLAUDE.md:
     "Idempotency in recon and dedup" — no append-only side effects)."""
     payload = build_findings_export(
-        merged, manual, unmatched_needs_validation, unmatched_hardening, run_info=run_info
+        merged, manual, unmatched_needs_validation, unmatched_hardening,
+        run_info=run_info, file_review=file_review,
     )
     out_path = Path(review_root) / FINDINGS_JSON_NAME
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

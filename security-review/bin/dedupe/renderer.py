@@ -449,9 +449,10 @@ def _render_needs_validation_section(
     lines = [
         "## Needs validation",
         "",
-        "Leads where the trace was followed but a decisive fact lives outside "
-        "the repository (deployment config, infrastructure, a secret store, "
-        "...). No severity, so no ranking table -- read each one.",
+        "Leads where the trace was followed but a piece of the path itself -- "
+        "its source or its sink -- lives outside the repository (another "
+        "service, external config). No severity, so no ranking table -- read "
+        "each one.",
         "",
     ]
     ordered = sorted(unmatched, key=lambda nv: (nv.source_file, nv.sink_file, nv.sink_line))
@@ -681,6 +682,48 @@ def _render_coverage_gaps(coverage_gaps: list[str] | None) -> list[str]:
     return lines
 
 
+FILE_REVIEW_PATH_PREVIEW = 50
+
+
+def _render_file_review(file_review) -> list[str]:
+    """`## File review coverage`: what workers say they did not read.
+
+    The per-slice table is the primary measure; the "no worker read it" line is
+    secondary because a later pass that re-reads a file hides the miss of the
+    pass before it. Self-reported by workers, so it only informs: no effect on
+    INCOMPLETE or on any verdict. None / no slices -> no section.
+    """
+    if file_review is None or not file_review.slices:
+        return []
+    lines = [
+        "## File review coverage",
+        "",
+        "Workers list the files they read in full. The list is self-reported and "
+        "changes no verdict.",
+        "",
+        "| Slice | Target files | Not read by the slice | Ledger |",
+        "|---|---|---|---|",
+    ]
+    for s in file_review.slices:
+        missed = str(len(s.unreviewed)) if s.ledger == "present" else "n/a"
+        lines.append(f"| {s.slice_id} | {s.target_count} | {missed} | {s.ledger} |")
+    lines.append("")
+    never = file_review.never_reviewed
+    lines.append(
+        f"Read by no worker: {len(never)} of {file_review.in_scope_count} in-scope file(s); "
+        f"unknown (the owning slice has no usable ledger): {len(file_review.unknown)}."
+    )
+    if never:
+        lines.append("")
+        for path in never[:FILE_REVIEW_PATH_PREVIEW]:
+            lines.append(f"- `{path}`")
+        extra = len(never) - FILE_REVIEW_PATH_PREVIEW
+        if extra > 0:
+            lines.append(f"- ... and {extra} more (full list: `findings.json`, `file_review.never_reviewed`)")
+    lines.append("")
+    return lines
+
+
 def render_summary(
     merged: list[MergedFinding],
     manual: list[MergedFinding],
@@ -695,6 +738,7 @@ def render_summary(
     unmatched_hardening: list[HardeningNote] | None = None,
     run_info=None,
     redacted_values: int = 0,
+    file_review=None,
 ) -> str:
     total_counted = len(merged) + len(manual)
     by_sev: dict[str, int] = {}
@@ -804,6 +848,7 @@ def render_summary(
         )
         lines.append("")
     lines.extend(_render_coverage_gaps(coverage_gaps))
+    lines.extend(_render_file_review(file_review))
     all_needs_validation = [nv for m in list(merged) + list(manual) for nv in m.needs_validation]
     all_needs_validation += unmatched_needs_validation or []
     coverage_lines = _render_checklist_coverage(
@@ -868,6 +913,7 @@ def render_report(
     resolutions: dict | None = None,
     run_info=None,
     redacted_values: int = 0,
+    file_review=None,
 ) -> str:
     """Legacy single-file report (all findings inline).
 
@@ -887,6 +933,7 @@ def render_report(
         unmatched_hardening=unmatched_hardening,
         run_info=run_info,
         redacted_values=redacted_values,
+        file_review=file_review,
     )]
     out.append("## Findings")
     out.append("")
@@ -946,6 +993,7 @@ def render_index_report(
     resolutions: dict | None = None,
     run_info=None,
     redacted_values: int = 0,
+    file_review=None,
 ) -> str:
     """Executive summary + index table linking to per-family detail files.
 
@@ -977,6 +1025,7 @@ def render_index_report(
             unmatched_hardening=unmatched_hardening,
             run_info=run_info,
             redacted_values=redacted_values,
+            file_review=file_review,
         )
     ]
     out.append("## Findings by category")
@@ -1087,6 +1136,7 @@ def write_split_report(
     resolutions: dict | None = None,
     run_info=None,
     redacted_values: int = 0,
+    file_review=None,
 ) -> list[Path]:
     """Write index + per-family detail files. Returns list of written paths."""
     details_dir.mkdir(parents=True, exist_ok=True)
@@ -1107,6 +1157,7 @@ def write_split_report(
             run_info=run_info,
             resolutions=resolutions,
             redacted_values=redacted_values,
+            file_review=file_review,
         ),
     )
     written.append(output_path)

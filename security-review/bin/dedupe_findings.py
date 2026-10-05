@@ -37,8 +37,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from dedupe.cost import estimate_cost  # noqa: E402
 from dedupe.export import FINDINGS_JSON_NAME, SCHEMA_VERSION as FINDINGS_SCHEMA_VERSION, write_findings_json  # noqa: E402
+from dedupe import file_review as file_review_mod  # noqa: E402
 from dedupe.models import FLAG_PARSE_FAILED  # noqa: E402
-from dedupe.parser import parse_wave  # noqa: E402
+from dedupe.parser import _derive_slice_id, parse_wave  # noqa: E402
 from dedupe.pipeline import attach_side_records, dedupe  # noqa: E402
 from dedupe.renderer import _write_reflowed, render_report, write_split_report  # noqa: E402
 import run_info  # noqa: E402
@@ -69,9 +70,11 @@ def _waves_balanced_models() -> dict[str, str]:
     for wave in plan_waves.WAVES:
         out[wave.wave_id] = wave.balanced_model
     out["WINF"] = plan_waves._winf_spec().balanced_model  # noqa: SLF001
-    # Literal, not read from plan_waves: the gap wave is defined there and must
+    # Literals, not read from plan_waves: the gap, backward and sweep waves are defined there and must
     # agree (a parity test pins it), but cost estimation must not depend on it.
     out["WGAP"] = "opus"
+    out["WBACK"] = "opus"
+    out["WSWEEP"] = "opus"
     return out
 
 
@@ -246,6 +249,21 @@ def _parsed_wave_slice_ids(paths: list[Path]) -> set[str]:
             continue
         ok.add(p.stem)
     return ok
+
+
+def _compute_file_review(
+    waves_plan: list[dict] | None,
+    ledgers: dict[str, list[str] | None],
+    present_slice_ids: set[str],
+    project_root: Path,
+):
+    """File review coverage for the report and findings.json; None without a plan."""
+    if waves_plan is None:
+        return None
+    review = file_review_mod.compute(waves_plan, ledgers, present_slice_ids, project_root)
+    for note in review.warnings:
+        print(f"Warning: {note}", file=sys.stderr)
+    return review
 
 
 def read_dispatch_gaps(path: Path | None, recovered: set[str] = frozenset()) -> list[str]:
@@ -467,6 +485,7 @@ def main(argv: list[str] | None = None) -> int:
             print("Error: no input files found", file=sys.stderr)
             return 2
         coverage_gaps = read_coverage_gaps(review_root) + recon_gap_lines + dispatch_gap_lines
+        file_review = _compute_file_review(waves_plan, {}, set(), args.project_root)
         details_dir = args.details_dir or args.output.parent / args.output.stem
         write_split_report(
             [],
@@ -476,11 +495,12 @@ def main(argv: list[str] | None = None) -> int:
             coverage_gaps=coverage_gaps,
             incomplete=True,
             run_info=run,
+            file_review=file_review,
         )
         # findings.json is the public contract (P2.4) — write it every run,
         # empty payload included, so a consumer never has to guess whether a
         # stale file from a previous run is still current.
-        write_findings_json(review_root, [], [], [], [], run_info=run)
+        write_findings_json(review_root, [], [], [], [], run_info=run, file_review=file_review)
         print(
             f"Wrote {args.output} (INCOMPLETE: no input findings; "
             f"{len(dispatch_gap_lines)} dispatch gap(s))"
@@ -491,8 +511,12 @@ def main(argv: list[str] | None = None) -> int:
     all_needs_validation = []
     all_hardening = []
     redacted_values = 0
+    ledgers: dict[str, list[str] | None] = {}
     for p in paths:
         wave = parse_wave(p, known)
+        for note in wave.warnings:
+            print(f"Warning: {p.name}: {note}", file=sys.stderr)
+        ledgers[_derive_slice_id(p)] = wave.reviewed_files
         redacted_values += wave.redacted
         all_findings.extend(wave.findings)
         all_needs_validation.extend(wave.needs_validation)
@@ -541,6 +565,7 @@ def main(argv: list[str] | None = None) -> int:
     coverage_gaps = read_coverage_gaps(review_root) + recon_gap_lines + dispatch_gap_lines
 
     cost = estimate_cost(paths, _waves_balanced_models())
+    file_review = _compute_file_review(waves_plan, ledgers, set(ledgers), args.project_root)
 
     if args.single_file:
         _write_reflowed(
@@ -556,6 +581,7 @@ def main(argv: list[str] | None = None) -> int:
                 resolutions=render_resolutions,
                 run_info=run,
                 redacted_values=redacted_values,
+                file_review=file_review,
             ),
         )
         write_findings_json(
@@ -563,6 +589,7 @@ def main(argv: list[str] | None = None) -> int:
             side_records.unmatched_needs_validation,
             side_records.unmatched_hardening,
             run_info=run,
+            file_review=file_review,
         )
         if state_usable:
             save_state(review_root, resolutions=new_resolutions)
@@ -588,12 +615,14 @@ def main(argv: list[str] | None = None) -> int:
         resolutions=render_resolutions,
         run_info=run,
         redacted_values=redacted_values,
+        file_review=file_review,
     )
     write_findings_json(
         review_root, merged, manual,
         side_records.unmatched_needs_validation,
         side_records.unmatched_hardening,
         run_info=run,
+        file_review=file_review,
     )
     if state_usable:
         save_state(review_root, resolutions=new_resolutions)

@@ -34,7 +34,7 @@ COST_PER_PART_USD: dict[str, float] = {
 }
 
 
-SLICE_ID_RE = re.compile(r"^(W(?:\d+|INF|GAP))_PART\d+$")
+SLICE_ID_RE = re.compile(r"^(W(?:\d+|INF|GAP|BACK|SWEEP))_PART\d+$")
 
 
 @dataclass(frozen=True)

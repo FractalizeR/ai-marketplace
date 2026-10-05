@@ -31,6 +31,10 @@ class WaveIdParse(unittest.TestCase):
     def test_wgap_part1(self):
         self.assertEqual(_wave_id_from_slice("WGAP_PART1"), "WGAP")
 
+    def test_backward_and_sweep_slices(self):
+        self.assertEqual(_wave_id_from_slice("WBACK_PART1"), "WBACK")
+        self.assertEqual(_wave_id_from_slice("WSWEEP_PART2"), "WSWEEP")
+
     def test_changes_suffix_is_no_longer_a_slice_id(self):
         self.assertIsNone(_wave_id_from_slice("W2_PART3_CHANGES"))
 
@@ -65,6 +69,27 @@ class EstimateCostBehaviour(unittest.TestCase):
         self.assertEqual(cost.parts_per_model, {"opus": 2})
         self.assertEqual(cost.unrecognized_slices, [])
         self.assertAlmostEqual(cost.total_usd, 0.60, places=2)
+
+    def test_backward_and_sweep_waves_are_priced_as_opus(self):
+        import dedupe_findings
+        waves = dedupe_findings._waves_balanced_models()
+        cost = estimate_cost([Path("WBACK_PART1.md"), Path("WSWEEP_PART1.md")], waves)
+        self.assertEqual(cost.parts_per_model, {"opus": 2})
+        self.assertEqual(cost.unrecognized_slices, [])
+
+    def test_literal_wave_models_agree_with_plan_waves(self):
+        import dedupe_findings
+        import plan_waves
+        waves = dedupe_findings._waves_balanced_models()
+        specs = {"WGAP": getattr(plan_waves, "GAP_WAVE", None),
+                 "WBACK": getattr(plan_waves, "BACKWARD_WAVE", None),
+                 "WSWEEP": getattr(plan_waves, "SWEEP_WAVE", None)}
+        if specs["WBACK"] is None or specs["WSWEEP"] is None:
+            self.skipTest("plan_waves has no BACKWARD_WAVE / SWEEP_WAVE yet")
+        for wave_id, spec in specs.items():
+            with self.subTest(wave=wave_id):
+                self.assertEqual(spec.wave_id, wave_id)
+                self.assertEqual(waves[wave_id], spec.balanced_model)
 
     def test_unmapped_wave_falls_into_unrecognized(self):
         # Wave id that plan_waves doesn't know about → unrecognized.

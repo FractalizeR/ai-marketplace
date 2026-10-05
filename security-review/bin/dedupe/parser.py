@@ -108,6 +108,73 @@ def _detect_wave_format(text: str) -> int | None:
 
 
 # ---------------------------------------------------------------------------
+# Reviewed-files ledger block.
+# ---------------------------------------------------------------------------
+
+REVIEWED_FILES_BEGIN = "<!-- reviewed_files:begin -->"
+REVIEWED_FILES_END = "<!-- reviewed_files:end -->"
+
+# One token, none of the markup that opens a finding header, a field line or
+# a comment: what a worker writes for a path, never finding text.
+_PATH_LIKE_RE = re.compile(r"^(?:-\s+)?`?[^\s`#*<>|]+`?$")
+
+
+def extract_reviewed_files(text: str) -> tuple[str, list[str] | None, list[str]]:
+    """Cut every `reviewed_files` block out of a wave file.
+
+    Returns `(text without blocks, raw entries, warnings)`. The entries are the
+    unnormalised lines of all closed blocks (several blocks are a union);
+    `None` means no closed block exists, so the ledger counts as absent.
+
+    An unclosed `begin` marker never swallows finding text: only the marker line
+    and the path-like lines right after it are removed, with one warning. The
+    cut happens before wave-format detection, so a block placed ahead of the
+    `wave_format` marker does not hide the marker.
+    """
+    if REVIEWED_FILES_BEGIN not in text:
+        return text, None, []
+
+    lines = text.split("\n")
+    out: list[str] = []
+    entries: list[str] = []
+    closed = unclosed = 0
+    tail_cut = False
+    i, n = 0, len(lines)
+    while i < n:
+        if lines[i].strip() != REVIEWED_FILES_BEGIN:
+            out.append(lines[i])
+            i += 1
+            continue
+        j = i + 1
+        while j < n and lines[j].strip() not in (REVIEWED_FILES_END, REVIEWED_FILES_BEGIN):
+            j += 1
+        if j < n and lines[j].strip() == REVIEWED_FILES_END:
+            entries.extend(ln.strip() for ln in lines[i + 1:j] if ln.strip())
+            closed += 1
+            i = j + 1
+        else:
+            unclosed += 1
+            i += 1
+            while i < n and _PATH_LIKE_RE.match(lines[i].strip()):
+                i += 1
+        tail_cut = not any(ln.strip() for ln in lines[i:])
+
+    if tail_cut:
+        # The blank lines that separated the block from the last finding body
+        # belong to the block.
+        while out and not out[-1].strip():
+            out.pop()
+        out.append("")
+    warnings_out: list[str] = []
+    if unclosed:
+        warnings_out.append(
+            f"{unclosed} unclosed `{REVIEWED_FILES_BEGIN}` block(s): the marker and "
+            "the path lines after it were ignored"
+        )
+    return "\n".join(out), (entries if closed else None), warnings_out
+
+
+# ---------------------------------------------------------------------------
 # Block splitting.
 # ---------------------------------------------------------------------------
 
@@ -594,8 +661,12 @@ def parse_wave(path: Path, known=None) -> ParsedWave:
       - known version (== WAVE_FORMAT_VERSION) -> `_split_verdict_blocks`,
         each block routed to Finding / NeedsValidation / HardeningNote.
       - any other declared version -> `WaveFormatError` (loud refusal).
+
+    `reviewed_files` blocks are cut out first (`extract_reviewed_files`), so
+    they never reach a finding body, snippet or hash. Warnings about them are
+    returned in `ParsedWave.warnings`, not emitted: the caller prints them once.
     """
-    text = path.read_text(encoding="utf-8")
+    text, reviewed_files, block_warnings = extract_reviewed_files(path.read_text(encoding="utf-8"))
     slice_id = _derive_slice_id(path)
     version = _detect_wave_format(text)
 
@@ -604,7 +675,9 @@ def parse_wave(path: Path, known=None) -> ParsedWave:
             _parse_finding_block(header, body, source_file=path.name, slice_id=slice_id)
             for header, body in _split_findings_blocks(text)
         ]
-        return _redacted(ParsedWave(findings=findings), known)
+        return _redacted(
+            ParsedWave(findings=findings, reviewed_files=reviewed_files, warnings=block_warnings), known
+        )
 
     if version != WAVE_FORMAT_VERSION:
         raise WaveFormatError(
@@ -632,7 +705,11 @@ def parse_wave(path: Path, known=None) -> ParsedWave:
             )
 
     return _redacted(
-        ParsedWave(findings=findings, needs_validation=needs_validation, hardening=hardening), known
+        ParsedWave(
+            findings=findings, needs_validation=needs_validation, hardening=hardening,
+            reviewed_files=reviewed_files, warnings=block_warnings,
+        ),
+        known,
     )
 
 

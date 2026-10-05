@@ -117,6 +117,13 @@ class ExportSchemaTests(unittest.TestCase):
         self.assertEqual(payload["schema_version"], SCHEMA_VERSION)
         self.assertIsInstance(payload["schema_version"], int)
 
+    def test_file_review_key_is_additive_and_optional(self):
+        from dedupe.file_review import FileReview
+        self.assertNotIn("file_review", build_findings_export([], [], [], []))
+        payload = build_findings_export([], [], [], [], file_review=FileReview())
+        self.assertEqual(payload["file_review"], {"slices": [], "never_reviewed": [], "unknown": []})
+        self.assertEqual(payload["schema_version"], 1)
+
     def test_empty_input_yields_empty_lists_not_missing_keys(self):
         payload = build_findings_export([], [], [], [])
         self.assertEqual(payload["confirmed"], [])

@@ -520,6 +520,10 @@ class ParsedWave:
     hardening: list[HardeningNote] = field(default_factory=list)
     # Secret-value replacements made in this wave's records at parse time.
     redacted: int = 0
+    # Raw lines of the worker's `reviewed_files` ledger; None = no closed block.
+    reviewed_files: list[str] | None = None
+    # Parse-time notes about the file (for the caller to print once).
+    warnings: list[str] = field(default_factory=list)
 
 
 @dataclass
