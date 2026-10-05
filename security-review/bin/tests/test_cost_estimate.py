@@ -81,11 +81,9 @@ class EstimateCostBehaviour(unittest.TestCase):
         import dedupe_findings
         import plan_waves
         waves = dedupe_findings._waves_balanced_models()
-        specs = {"WGAP": getattr(plan_waves, "GAP_WAVE", None),
-                 "WBACK": getattr(plan_waves, "BACKWARD_WAVE", None),
-                 "WSWEEP": getattr(plan_waves, "SWEEP_WAVE", None)}
-        if specs["WBACK"] is None or specs["WSWEEP"] is None:
-            self.skipTest("plan_waves has no BACKWARD_WAVE / SWEEP_WAVE yet")
+        specs = {"WGAP": plan_waves.GAP_WAVE,
+                 "WBACK": plan_waves.BACKWARD_WAVE,
+                 "WSWEEP": plan_waves.SWEEP_WAVE}
         for wave_id, spec in specs.items():
             with self.subTest(wave=wave_id):
                 self.assertEqual(spec.wave_id, wave_id)

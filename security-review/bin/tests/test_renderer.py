@@ -746,6 +746,11 @@ class VerdictBucketRenderingTests(unittest.TestCase):
             "* **precondition**: carries needs_trusted_integration_compromise —", body
         )
 
+    def test_precondition_note_points_to_confirmed_not_needs_validation(self):
+        body = render_hardening_entry(1, self._flagged_hn())
+        self.assertIn("re-check as confirmed (with the key), or drop the key", body)
+        self.assertNotIn("or needs_validation", body)
+
     def test_standalone_flagged_hardening_explains_the_flag(self):
         body = render_hardening_entry(1, self._flagged_hn())
         title = body.splitlines()[0]

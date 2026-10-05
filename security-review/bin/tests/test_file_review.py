@@ -119,6 +119,71 @@ class ExtractReviewedFilesTests(unittest.TestCase):
         self.assertNotIn("reviewed_files", cleaned)
 
 
+class LedgerRobustnessTests(unittest.TestCase):
+    """Synthetic wave files with malformed or look-alike ledger blocks."""
+
+    def test_finding_inside_a_closed_block_survives(self):
+        text = MARKER + BEGIN + "\nsrc/A.php\n" + _vuln(1) + END + "\n"
+        cleaned, entries, warns = extract_reviewed_files(text)
+        self.assertEqual(entries, ["src/A.php"])
+        self.assertIn("# Vulnerability 1", cleaned)
+        self.assertEqual(len(warns), 1)
+        wave = _parse_text(text)
+        self.assertEqual(len(wave.findings), 1)
+        self.assertEqual(wave.reviewed_files, ["src/A.php"])
+
+    def test_marker_without_inner_spaces_is_recognized(self):
+        text = MARKER + _vuln() + "\n<!--reviewed_files:begin-->\nsrc/Z.php\n<!--  reviewed_files:end  -->\n"
+        cleaned, entries, warns = extract_reviewed_files(text)
+        self.assertEqual(entries, ["src/Z.php"])
+        self.assertNotIn("src/Z.php", cleaned)
+        self.assertEqual(warns, [])
+        self.assertNotIn("src/Z.php", _parse_text(text).findings[0].raw_body)
+
+    def test_markers_inside_fenced_snippet_are_not_a_block(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                body = _vuln().replace(
+                    "* **sink_snippet**: $em->createQuery($s);\n",
+                    f"* **sink_snippet**: |\n    {fence}\n    echo 1;\n    {BEGIN}\n    src/Fake.php\n    {END}\n    {fence}\n",
+                )
+                text = MARKER + body + "\n" + _block("src/A.php")
+                cleaned, entries, warns = extract_reviewed_files(text)
+                self.assertEqual(entries, ["src/A.php"])
+                self.assertIn("src/Fake.php", cleaned)
+                self.assertEqual(warns, [])
+
+    def test_fence_wrapping_only_the_block_is_accepted(self):
+        for fence in ("```", "~~~~", "```text"):
+            with self.subTest(fence=fence):
+                close = fence.rstrip("text")
+                text = MARKER + _vuln() + "\n" + fence + "\n" + _block("src/Z.php", "src/Y.php") + close + "\n"
+                cleaned, entries, warns = extract_reviewed_files(text)
+                self.assertEqual(entries, ["src/Z.php", "src/Y.php"])
+                self.assertEqual(warns, [])
+                self.assertNotIn("```", cleaned)
+                self.assertNotIn("~~~", cleaned)
+                self.assertNotIn("src/Z.php", _parse_text(text).findings[0].raw_body)
+
+    def test_fence_with_markers_plus_code_stays_ignored(self):
+        text = (MARKER + _vuln() + "\n```\n$x = 1;\n" + _block("src/Fake.php") + "```\n\n" + _block("src/A.php"))
+        cleaned, entries, warns = extract_reviewed_files(text)
+        self.assertEqual(entries, ["src/A.php"])
+        self.assertIn("src/Fake.php", cleaned)
+        self.assertEqual(warns, [])
+
+    def test_unclosed_fence_does_not_hide_the_real_block(self):
+        text = MARKER + _vuln().replace("$em->createQuery($s);", "```") + "\n" + _block("src/A.php")
+        _, entries, _ = extract_reviewed_files(text)
+        self.assertEqual(entries, ["src/A.php"])
+
+    def test_partial_annotation_stays_a_ledger_line(self):
+        text = MARKER + _vuln() + "\n" + _block("src/A.php", "src/G.php (partial)")
+        cleaned, entries, _ = extract_reviewed_files(text)
+        self.assertEqual(entries, ["src/A.php", "src/G.php (partial)"])
+        self.assertNotIn("partial", cleaned)
+
+
 def _parse_text(text: str):
     with tempfile.TemporaryDirectory() as d:
         waves = Path(d) / "waves"
@@ -178,6 +243,45 @@ class NormalizeEntriesTests(unittest.TestCase):
         self.assertEqual(out, ["src/A.php"])
         self.assertEqual(len(warns), 1)
         self.assertIn("W1_PART1", warns[0])
+
+
+class NormalizeLedgerShapesTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_line_suffix_and_backslashes_are_normalized(self):
+        out, warns = fr.normalize_entries(
+            ["src/F.php:12", "`src/G.php:3-9`", "src\\Sub\\H.php"], self.root,
+            targets={"src/F.php", "src/G.php", "src/Sub/H.php"},
+        )
+        self.assertEqual(out, ["src/F.php", "src/G.php", "src/Sub/H.php"])
+        self.assertEqual(warns, [])
+
+    def test_partial_is_dropped_with_one_aggregated_warning(self):
+        out, warns = fr.normalize_entries(
+            ["src/A.php", "src/G.php (partial)", "src/Nope.php"], self.root,
+            label="W1_PART1", targets={"src/A.php", "src/G.php"},
+        )
+        self.assertEqual(out, ["src/A.php"])
+        self.assertEqual(len(warns), 1)
+        self.assertIn("W1_PART1", warns[0])
+        self.assertIn("src/G.php (partial)", warns[0])
+        self.assertIn("src/Nope.php", warns[0])
+
+    def test_existing_file_outside_targets_is_kept_silently(self):
+        (self.root / "src").mkdir()
+        (self.root / "src" / "X.php").write_text("<?php")
+        out, warns = fr.normalize_entries(["src/X.php:4"], self.root, targets={"src/A.php"})
+        self.assertEqual(out, ["src/X.php"])
+        self.assertEqual(warns, [])
+
+    def test_compute_counts_suffixed_entry_as_read_and_warns_on_junk(self):
+        plan = _plan(("W1_PART1", ["src/F.php", "src/G.php"]))
+        r = fr.compute(plan, {"W1_PART1": ["src/F.php:12", "src/G.php (partial)"]}, {"W1_PART1"}, self.root)
+        self.assertEqual(r.slices[0].unreviewed, ["src/G.php"])
+        self.assertEqual(len(r.warnings), 1)
 
 
 def _plan(*slices) -> list[dict]:

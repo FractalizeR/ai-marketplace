@@ -291,7 +291,7 @@ def _precondition_note(hn: HardeningNote) -> list[str]:
     keys = ", ".join(hardening_precondition_keys(hn.condition_keys))
     return [
         f"* **precondition**: carries {keys} — a precondition means someone is "
-        "affected once it holds; re-check as confirmed (with the key) or needs_validation, "
+        "affected once it holds; re-check as confirmed (with the key), "
         "or drop the key if it names no precondition"
     ]
 
@@ -808,7 +808,7 @@ def render_summary(
     if hardening_with_precondition:
         lines.append(
             f"- Hardening notes carrying a precondition key: {hardening_with_precondition} "
-            f"{FLAG_HARDENING_WITH_PRECONDITION} — re-check each as confirmed or needs_validation"
+            f"{FLAG_HARDENING_WITH_PRECONDITION} — re-check each as confirmed (with the key), or drop the key if it names no precondition"
         )
 
     if redacted_values:

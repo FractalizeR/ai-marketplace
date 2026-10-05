@@ -114,48 +114,115 @@ def _detect_wave_format(text: str) -> int | None:
 REVIEWED_FILES_BEGIN = "<!-- reviewed_files:begin -->"
 REVIEWED_FILES_END = "<!-- reviewed_files:end -->"
 
+# Whitespace-tolerant, like `_WAVE_FORMAT_MARKER_RE`; matched on a stripped line.
+_REVIEWED_BEGIN_RE = re.compile(r"^<!--\s*reviewed_files:\s*begin\s*-->$")
+_REVIEWED_END_RE = re.compile(r"^<!--\s*reviewed_files:\s*end\s*-->$")
+_REVIEWED_ANY_RE = re.compile(r"<!--\s*reviewed_files:")
+
 # One token, none of the markup that opens a finding header, a field line or
-# a comment: what a worker writes for a path, never finding text.
-_PATH_LIKE_RE = re.compile(r"^(?:-\s+)?`?[^\s`#*<>|]+`?$")
+# a comment: what a worker writes for a path, never finding text. A trailing
+# `(note)` is tolerated so `src/G.php (partial)` stays a ledger line (the
+# normaliser rejects it) instead of leaking into a finding body.
+_PATH_LIKE_RE = re.compile(r"^(?:-\s+)?`?[^\s`#*<>|]+`?(?:\s+\([^)]*\))?$")
+
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _fenced_lines(lines: list[str]) -> tuple[set[int], set[int]]:
+    """`(fenced, wrapper_fences)`: indices of lines inside (or delimiting) a
+    closed fenced code block, and the delimiter lines of fences whose only
+    non-blank content is one complete `reviewed_files` block (a worker that
+    copied the prompt's example fence). Wrapper fences are not in `fenced`.
+
+    A fence that never closes does not count: a stray ``` inside an indented
+    snippet must not hide the rest of the file.
+    """
+    fenced: set[int] = set()
+    wrappers: set[int] = set()
+    i, n = 0, len(lines)
+    while i < n:
+        m = _FENCE_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        mark = m.group(1)
+        close = None
+        for j in range(i + 1, n):
+            c = _FENCE_RE.match(lines[j])
+            if (c and c.group(1)[0] == mark[0] and len(c.group(1)) >= len(mark)
+                    and not lines[j].strip().strip(mark[0])):
+                close = j
+                break
+        if close is None:
+            i += 1
+            continue
+        inner = [ln.strip() for ln in lines[i + 1:close] if ln.strip()]
+        if (len(inner) >= 2 and _REVIEWED_BEGIN_RE.match(inner[0]) and _REVIEWED_END_RE.match(inner[-1])
+                and all(_PATH_LIKE_RE.match(x) for x in inner[1:-1])):
+            wrappers.update((i, close))
+        else:
+            fenced.update(range(i, close + 1))
+        i = close + 1
+    return fenced, wrappers
 
 
 def extract_reviewed_files(text: str) -> tuple[str, list[str] | None, list[str]]:
     """Cut every `reviewed_files` block out of a wave file.
 
     Returns `(text without blocks, raw entries, warnings)`. The entries are the
-    unnormalised lines of all closed blocks (several blocks are a union);
-    `None` means no closed block exists, so the ledger counts as absent.
+    path-like lines of all closed blocks (several blocks are a union); `None`
+    means no closed block exists, so the ledger counts as absent. Markers
+    inside fenced code blocks (a snippet quoting a template) are not markers.
 
-    An unclosed `begin` marker never swallows finding text: only the marker line
-    and the path-like lines right after it are removed, with one warning. The
-    cut happens before wave-format detection, so a block placed ahead of the
-    `wave_format` marker does not hide the marker.
+    Only path-like lines are consumed from a closed block; any other non-blank
+    line between the markers stays in the text (so a finding placed there is
+    still parsed), with one warning per file. An unclosed `begin` marker never
+    swallows finding text either: only the marker line and the path-like lines
+    right after it are removed, with one warning. The cut happens before
+    wave-format detection, so a block placed ahead of the `wave_format` marker
+    does not hide the marker.
     """
-    if REVIEWED_FILES_BEGIN not in text:
+    if not _REVIEWED_ANY_RE.search(text):
         return text, None, []
 
     lines = text.split("\n")
+    fenced, wrappers = _fenced_lines(lines)
+
+    def is_marker(k: int, rx: re.Pattern) -> bool:
+        return k not in fenced and bool(rx.match(lines[k].strip()))
+
     out: list[str] = []
     entries: list[str] = []
-    closed = unclosed = 0
+    closed = unclosed = stray = 0
     tail_cut = False
     i, n = 0, len(lines)
     while i < n:
-        if lines[i].strip() != REVIEWED_FILES_BEGIN:
-            out.append(lines[i])
+        if not is_marker(i, _REVIEWED_BEGIN_RE):
+            if i not in wrappers:
+                out.append(lines[i])
             i += 1
             continue
         j = i + 1
-        while j < n and lines[j].strip() not in (REVIEWED_FILES_END, REVIEWED_FILES_BEGIN):
+        while j < n and not (is_marker(j, _REVIEWED_END_RE) or is_marker(j, _REVIEWED_BEGIN_RE)):
             j += 1
-        if j < n and lines[j].strip() == REVIEWED_FILES_END:
-            entries.extend(ln.strip() for ln in lines[i + 1:j] if ln.strip())
+        if j < n and is_marker(j, _REVIEWED_END_RE):
+            for k in range(i + 1, j):
+                ln = lines[k].strip()
+                if not ln:
+                    continue
+                if k not in fenced and _PATH_LIKE_RE.match(ln):
+                    entries.append(ln)
+                else:
+                    out.append(lines[k])
+                    stray += 1
             closed += 1
             i = j + 1
+            if i in wrappers:
+                i += 1
         else:
             unclosed += 1
             i += 1
-            while i < n and _PATH_LIKE_RE.match(lines[i].strip()):
+            while i < n and i not in fenced and _PATH_LIKE_RE.match(lines[i].strip()):
                 i += 1
         tail_cut = not any(ln.strip() for ln in lines[i:])
 
@@ -170,6 +237,11 @@ def extract_reviewed_files(text: str) -> tuple[str, list[str] | None, list[str]]
         warnings_out.append(
             f"{unclosed} unclosed `{REVIEWED_FILES_BEGIN}` block(s): the marker and "
             "the path lines after it were ignored"
+        )
+    if stray:
+        warnings_out.append(
+            f"{stray} non-path line(s) inside a `reviewed_files` block were left in the "
+            "wave text, not read as ledger entries"
         )
     return "\n".join(out), (entries if closed else None), warnings_out
 

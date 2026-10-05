@@ -10,8 +10,12 @@ verdict, `sink_hash`, primary selection or the INCOMPLETE marker.
 from __future__ import annotations
 
 import posixpath
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_PARTIAL_RE = re.compile(r"\s+\([^)]*\)$")
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
 
 LEDGER_PRESENT = "present"
 LEDGER_NO_BLOCK = "no_block"
@@ -55,18 +59,24 @@ class FileReview:
 
 
 def normalize_entries(
-    raw: list[str], project_root: Path, *, label: str = ""
+    raw: list[str], project_root: Path, *, label: str = "", targets: set[str] | None = None
 ) -> tuple[list[str], list[str]]:
     """Ledger lines -> unique project-relative posix paths, plus warnings.
 
-    Strips a leading `- `, backticks and `./`; an absolute path under
-    `project_root` becomes relative; any other absolute path (or one climbing
-    out with `..`) is dropped with a warning.
+    Strips a leading `- `, backticks, `./` and a trailing `:<line>` /
+    `:<line>-<line>`; `\\` becomes `/`; an absolute path under `project_root`
+    becomes relative; any other absolute path (or one climbing out with `..`)
+    is dropped with a warning. An entry annotated `(partial)` (any trailing
+    parenthesised note) is dropped: a partly read file is not read in full.
+    With `targets` given, an entry that is neither one of them nor an existing
+    file under `project_root` is dropped too. Each kind of drop yields one
+    aggregated warning line.
     """
     roots = {Path(project_root).absolute(), Path(project_root).resolve()}
     seen: set[str] = set()
     out: list[str] = []
     dropped: list[str] = []
+    unusable: list[str] = []
     for line in raw:
         entry = line.strip()
         if entry.startswith("- "):
@@ -74,6 +84,11 @@ def normalize_entries(
         entry = entry.strip().strip("`").strip()
         if not entry:
             continue
+        if _PARTIAL_RE.search(entry):
+            unusable.append(entry)
+            continue
+        entry = entry.replace("\\", "/")
+        entry = _LINE_SUFFIX_RE.sub("", entry)
         if posixpath.isabs(entry):
             rel = None
             for root in roots:
@@ -90,18 +105,29 @@ def normalize_entries(
         if entry in (".", "") or entry == ".." or entry.startswith("../"):
             dropped.append(line.strip())
             continue
+        if targets is not None and entry not in targets and not any(
+            (root / entry).is_file() for root in roots
+        ):
+            unusable.append(line.strip())
+            continue
         if entry not in seen:
             seen.add(entry)
             out.append(entry)
     warnings: list[str] = []
-    if dropped:
-        prefix = f"{label}: " if label else ""
-        shown = ", ".join(f"`{d}`" for d in dropped[:3])
-        more = f", +{len(dropped) - 3} more" if len(dropped) > 3 else ""
-        warnings.append(
-            f"{prefix}{len(dropped)} reviewed_files entr{'y' if len(dropped) == 1 else 'ies'} "
-            f"outside the project root dropped ({shown}{more})"
+    prefix = f"{label}: " if label else ""
+
+    def _line(items: list[str], what: str) -> str:
+        shown = ", ".join(f"`{d}`" for d in items[:3])
+        more = f", +{len(items) - 3} more" if len(items) > 3 else ""
+        return (
+            f"{prefix}{len(items)} reviewed_files entr{'y' if len(items) == 1 else 'ies'} "
+            f"{what} dropped ({shown}{more})"
         )
+
+    if dropped:
+        warnings.append(_line(dropped, "outside the project root"))
+    if unusable:
+        warnings.append(_line(unusable, "partially read or naming no in-scope or existing file"))
     return out, warnings
 
 
@@ -119,12 +145,19 @@ def compute(
     wave file exists but has no block is `no_block`; no wave file, `no_file`.
     """
     warnings: list[str] = []
+    all_targets = {
+        t
+        for entry in waves_plan
+        if isinstance(entry.get("target_files"), list)
+        for t in entry["target_files"]
+        if isinstance(t, str)
+    }
     ledger_sets: dict[str, set[str]] = {}
     for slice_id in sorted(ledgers):
         raw = ledgers[slice_id]
         if raw is None:
             continue
-        entries, notes = normalize_entries(raw, project_root, label=slice_id)
+        entries, notes = normalize_entries(raw, project_root, label=slice_id, targets=all_targets)
         ledger_sets[slice_id] = set(entries)
         warnings.extend(notes)
     read_anywhere: set[str] = set().union(*ledger_sets.values()) if ledger_sets else set()
