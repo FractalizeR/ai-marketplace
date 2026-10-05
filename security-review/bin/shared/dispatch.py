@@ -16,6 +16,9 @@ CLI:
         --project-root P --review-root R --core-root C
         --worker-cmd-template "<tmpl>" [--max-parallel 6] [--allow-gaps] [--timeout S]
         | --role=recon --role-cmd-template "<tmpl>"
+    `--pass N` (1|2) dispatches only the slices whose `pass` field equals N (absent = 1);
+    without it the whole plan runs. dispatch_gaps.json keeps entries of slices of the
+    full plan outside the current pass.
     Template fields: {model}{project_root}{review_root}{core_root}{slice_id}{capture}{slice_config}.
     exit 0 all present / 1 gaps (allow-gaps) / 2 error (incl. DispatchGapError in strict).
 
@@ -208,14 +211,39 @@ def write_per_slice_config(slice: Mapping, roots: Roots) -> Path:
 # ---------------------------------------------------------------------------
 
 
+def _gap_entry(g) -> dict:
+    return {"slice_id": g.slice_id, "reason": g.gap_reason, "returncode": g.returncode}
+
+
 def write_dispatch_gaps(gaps: list, path: Path) -> None:
     """Write JSON list [{slice_id, reason, returncode}] in plan_index order. Atomic."""
     ordered = sorted(gaps, key=lambda g: g.plan_index)
-    payload = [
-        {"slice_id": g.slice_id, "reason": g.gap_reason, "returncode": g.returncode}
-        for g in ordered
+    _write_gap_entries([_gap_entry(g) for g in ordered], path)
+
+
+def _write_gap_entries(entries: list, path: Path) -> None:
+    _atomic_write_text(Path(path), json.dumps(entries, indent=2) + "\n")
+
+
+def merge_dispatch_gaps(old: list, current_gaps: list, plan_ids: set, pass_ids: set) -> list:
+    """Gap entries (dicts) after a pass: old entries of slices in the full plan but
+    outside this pass, then this pass's gaps. Entries of slices absent from the plan
+    are dropped. Empty result means the file must be removed."""
+    carried_ids = set(plan_ids) - set(pass_ids)
+    kept = [
+        e for e in old
+        if isinstance(e, dict) and e.get("slice_id") in carried_ids
     ]
-    _atomic_write_text(Path(path), json.dumps(payload, indent=2) + "\n")
+    ordered = sorted(current_gaps, key=lambda g: g.plan_index)
+    return kept + [_gap_entry(g) for g in ordered]
+
+
+def _read_old_gaps(path: Path) -> list:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
 
 
 # ---------------------------------------------------------------------------
@@ -251,8 +279,12 @@ def dispatch_waves(
     strict: bool = True,
     timeout=None,
     gaps_path: Path | None = None,
+    plan_ids: set | None = None,
 ) -> DispatchReport:
-    """Fan out one worker per slice (≤6 concurrent) and classify gaps."""
+    """Fan out one worker per slice (≤6 concurrent) and classify gaps.
+
+    `plan` is what runs now (one pass); `plan_ids` are the slice ids of the full plan
+    (default: the ids in `plan`), used to carry over gap entries of other passes."""
     waves_dir = roots.review_root / "waves"
     waves_dir.mkdir(parents=True, exist_ok=True)
 
@@ -261,6 +293,10 @@ def dispatch_waves(
         wp = wave_output_path(roots, slice["slice_id"])
         if wp.exists():
             wp.unlink()
+        # A fixed-name capture left by an earlier run would be "recovered" later.
+        cp = capture_path(roots, slice["slice_id"])
+        if cp is not None and cp.exists():
+            cp.unlink()
 
     # Build per-slice argv up front (validates labels deterministically).
     tasks: list[tuple[int, Mapping, list]] = []
@@ -325,8 +361,11 @@ def dispatch_waves(
     target = gaps_path or (roots.review_root / "dispatch_gaps.json")
     if gaps and strict:
         raise DispatchGapError(gaps)
-    if gaps:
-        write_dispatch_gaps(gaps, target)
+    pass_ids = {s["slice_id"] for s in plan}
+    full_ids = set(plan_ids) if plan_ids is not None else pass_ids
+    merged = merge_dispatch_gaps(_read_old_gaps(target), gaps, full_ids | pass_ids, pass_ids)
+    if merged:
+        _write_gap_entries(merged, target)
     elif target.exists():
         target.unlink()
     return report
@@ -435,6 +474,8 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     parser.add_argument("--max-parallel", type=int, default=6)
     parser.add_argument("--allow-gaps", action="store_true")
     parser.add_argument("--timeout", type=float, default=None)
+    parser.add_argument("--pass", dest="pass_no", type=int, choices=(1, 2), default=None,
+                        help="dispatch only slices of this pass (absent field = 1)")
     args = parser.parse_args(argv)
 
     run = runner if runner is not None else default_runner
@@ -480,6 +521,10 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
               file=sys.stderr)
         return 2
 
+    full_ids = {s["slice_id"] for s in plan}
+    if args.pass_no is not None:
+        plan = [s for s in plan if s.get("pass", 1) == args.pass_no]
+
     builder = make_wave_command_builder(args.worker_cmd_template)
     try:
         report = dispatch_waves(
@@ -491,6 +536,7 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
             max_parallel=args.max_parallel,
             strict=not args.allow_gaps,
             timeout=args.timeout,
+            plan_ids=full_ids,
         )
     except DispatchConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)

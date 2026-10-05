@@ -546,5 +546,186 @@ class RegressionFixTests(unittest.TestCase):
             self.assertFalse(stale.exists())
 
 
+class PassDispatchTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        self._old_stdout = sys.stdout
+        sys.stdout = io.StringIO()
+
+    def tearDown(self):
+        sys.stdout = self._old_stdout
+
+    @staticmethod
+    def _slice(slice_id, pass_no=None):
+        s = make_slice(slice_id)
+        if pass_no is not None:
+            s["pass"] = pass_no
+        return s
+
+    def _run(self, d, plan, review, *, extra=(), success=None, ran=None, capture_dir=None):
+        dd = Path(d)
+        (dd / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        (dd / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+
+        def runner(argv, timeout):
+            sid = argv[1]
+            if ran is not None:
+                ran.append(sid)
+            if success is None or sid in success:
+                wp = review / "waves" / f"{sid}.md"
+                wp.parent.mkdir(parents=True, exist_ok=True)
+                wp.write_text("f", encoding="utf-8")
+            return RunResult(returncode=0, stdout="", stderr="", timed_out=False)
+
+        args = [
+            "--plan", str(dd / "plan.json"), "--model-map", str(dd / "mm.json"),
+            "--project-root", str(dd / "proj"), "--review-root", str(review),
+            "--core-root", str(dd / "core"),
+            "--worker-cmd-template", "worker {slice_id} {model}",
+            "--allow-gaps",
+        ]
+        if capture_dir is not None:
+            args += ["--capture-dir", str(capture_dir)]
+        return dp.main(args + list(extra), runner=runner)
+
+    def _gaps(self, review):
+        p = review / "dispatch_gaps.json"
+        return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
+
+    def test_pass_filters_slices_missing_pass_is_1(self):
+        plan = [self._slice("W1_PART1"), self._slice("W2_PART1", 1),
+                self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            ran = []
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "1"], ran=ran), 0)
+            self.assertEqual(sorted(ran), ["W1_PART1", "W2_PART1"])
+            ran.clear()
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "2"], ran=ran), 0)
+            self.assertEqual(ran, ["WSWEEP_PART1"])
+
+    def test_without_pass_runs_whole_plan(self):
+        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            ran = []
+            self._run(d, plan, Path(d) / "review", ran=ran)
+            self.assertEqual(sorted(ran), ["W1_PART1", "WSWEEP_PART1"])
+
+    def test_pass2_gap_keeps_pass1_gap(self):
+        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "1"],
+                                       success=set()), 1)
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "2"],
+                                       success=set()), 1)
+            self.assertEqual([g["slice_id"] for g in self._gaps(review)],
+                             ["W1_PART1", "WSWEEP_PART1"])
+
+    def test_clean_pass2_keeps_pass1_entry(self):
+        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            self._run(d, plan, review, extra=["--pass", "1"], success=set())
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "2"]), 0)
+            self.assertEqual([g["slice_id"] for g in self._gaps(review)], ["W1_PART1"])
+
+    def test_clean_rerun_of_pass_clears_own_entry_and_file(self):
+        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            self._run(d, plan, review, extra=["--pass", "1"], success=set())
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "1"]), 0)
+            self.assertIsNone(self._gaps(review))
+
+    def test_entry_for_slice_absent_from_plan_is_dropped(self):
+        # Full run leaves a WSWEEP gap; rerun with --quick (no pass-2 slices).
+        full = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        quick = [self._slice("W1_PART1")]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            self.assertEqual(self._run(d, full, review, success={"W1_PART1"}), 1)
+            self.assertEqual([g["slice_id"] for g in self._gaps(review)], ["WSWEEP_PART1"])
+            self.assertEqual(self._run(d, quick, review, extra=["--pass", "1"]), 0)
+            self.assertIsNone(self._gaps(review))
+            self._run(d, full, review, success={"W1_PART1"})
+            self.assertEqual(self._run(d, quick, review, extra=["--pass", "2"]), 0)
+            self.assertIsNone(self._gaps(review))
+
+    def test_empty_filter_exit0_and_report(self):
+        import io
+        plan = [self._slice("W1_PART1")]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            ran = []
+            sys.stdout = io.StringIO()
+            rc = self._run(d, plan, review, extra=["--pass", "2"], ran=ran)
+            out = json.loads(sys.stdout.getvalue())
+            self.assertEqual(rc, 0)
+            self.assertEqual(ran, [])
+            self.assertEqual(out, {"all_present": True, "results": 0, "gaps": []})
+
+    def test_empty_filter_keeps_other_pass_entry(self):
+        plan = [self._slice("W1_PART1")]
+        with tempfile.TemporaryDirectory() as d:
+            review = Path(d) / "review"
+            self._run(d, plan, review, extra=["--pass", "1"], success=set())
+            self.assertEqual(self._run(d, plan, review, extra=["--pass", "2"]), 0)
+            self.assertEqual([g["slice_id"] for g in self._gaps(review)], ["W1_PART1"])
+
+    def test_stale_capture_removed_before_run(self):
+        plan = [self._slice("W1_PART1"), self._slice("WSWEEP_PART1", 2)]
+        with tempfile.TemporaryDirectory() as d:
+            cap = Path(d) / "cap"
+            cap.mkdir()
+            mine = cap / "W1_PART1.capture.txt"
+            other = cap / "WSWEEP_PART1.capture.txt"
+            mine.write_text("old", encoding="utf-8")
+            other.write_text("old", encoding="utf-8")
+            seen = {}
+
+            def runner_probe(argv, timeout):
+                seen["mine"] = mine.exists()
+                return RunResult(returncode=0, stdout="", stderr="", timed_out=False)
+
+            dd = Path(d)
+            (dd / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            (dd / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+            dp.main([
+                "--plan", str(dd / "plan.json"), "--model-map", str(dd / "mm.json"),
+                "--project-root", str(dd / "proj"), "--review-root", str(dd / "review"),
+                "--core-root", str(dd / "core"), "--capture-dir", str(cap),
+                "--worker-cmd-template", "worker {slice_id} {model}",
+                "--allow-gaps", "--pass", "1",
+            ], runner=runner_probe)
+            self.assertFalse(seen["mine"])
+            self.assertTrue(other.exists())
+
+    def test_pass_3_is_argparse_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            import io
+            err = io.StringIO()
+            old = sys.stderr
+            sys.stderr = err
+            try:
+                with self.assertRaises(SystemExit) as cm:
+                    self._run(d, [self._slice("W1_PART1")], Path(d) / "review",
+                              extra=["--pass", "3"])
+            finally:
+                sys.stderr = old
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_merge_dispatch_gaps_unit(self):
+        class G:
+            slice_id, gap_reason, returncode, plan_index = "B", "crash", 1, 0
+
+        old = [{"slice_id": "A", "reason": "crash", "returncode": 1},
+               {"slice_id": "B", "reason": "timeout", "returncode": None},
+               {"slice_id": "Z", "reason": "crash", "returncode": 1}]
+        out = dp.merge_dispatch_gaps(old, [G()], {"A", "B"}, {"B"})
+        self.assertEqual([e["slice_id"] for e in out], ["A", "B"])
+        self.assertEqual(out[1]["reason"], "crash")
+
+
 if __name__ == "__main__":
     unittest.main()
