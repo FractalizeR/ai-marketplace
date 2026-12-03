@@ -6,6 +6,7 @@ bundle — never the repo's gitignored dist/ and never a real `codex`.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -244,6 +245,125 @@ class FrsrTests(unittest.TestCase):
         self.assertNotIn("provenance", saved)
         argv = record.read_text().splitlines()
         self.assertEqual(argv[:3], ["exec", "-m", "big"])
+
+    def _run_with_path(self, extra_path, *args):
+        proc = subprocess.run(
+            ["bash", str(self.launcher), *args], cwd=self.project,
+            capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            env={**os.environ, "PATH": f"{extra_path}:{self.pybin}:/usr/bin:/bin",
+                 "CODEX_HOME": str(self.codex_home)},
+        )
+        return proc
+
+    def _fake_bin(self, **scripts):
+        fakebin = self.tmp / "fakebin"
+        fakebin.mkdir(exist_ok=True)
+        for name, body in scripts.items():
+            f = fakebin / name
+            f.write_text(body)
+            f.chmod(0o755)
+        return fakebin
+
+    def test_help_documents_effort_and_fallback_semantics(self):
+        _, out, _ = self.run_frsr("--help")
+        for text in ("--effort <level>", "--fallback <model-id>", '"config"', '"none"',
+                     "Absent: the saved value stays"):
+            self.assertIn(text, out)
+
+    def test_effort_preview_prints_passed_per_process_and_c_flag(self):
+        (self.codex_home / "config.toml").write_text('model = "big"\nmodel_reasoning_effort = "low"\n')
+        rc, out, _ = self.run_frsr("--models", "high=big,fast=small", "--effort", "high")
+        self.assertEqual(rc, 0)
+        self.assertIn("effort=high (passed per process)", out)
+        self.assertNotIn("reasoning effort=", out)
+        self.assertIn("-c model_reasoning_effort=high", out)
+        self.assert_project_empty()
+
+    def test_no_effort_keeps_config_line_and_no_c_flag(self):
+        rc, out, _ = self.run_frsr("--models", "high=big,fast=small")
+        self.assertIn("reasoning effort=unknown", out)
+        self.assertNotIn("model_reasoning_effort=", out)
+
+    def test_invalid_effort_and_fallback_rejected_before_any_write(self):
+        for flags in (["--effort", "High"], ["--fallback", ""], ["--fallback", "a b"]):
+            with self.subTest(flags=flags):
+                rc, _, err = self.run_frsr("--models", "high=big,fast=small", *flags)
+                self.assertEqual(rc, 2)
+                self.assertIn("invalid options", err)
+                self.assert_project_empty()
+
+    def test_effort_without_models_and_without_saved_map_is_an_error(self):
+        rc, _, err = self.run_frsr("--effort", "high")
+        self.assertEqual(rc, 2)
+        self.assertIn("--models", err)
+        self.assert_project_empty()
+
+    def test_effort_alone_updates_saved_map_view_and_keeps_tiers(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text(
+            '{"high": "saved-big", "fast": "saved-small", "fallback_model": "model-x"}')
+        before = (review / ".model_map.json").read_text()
+        proc = self._run_with_path(self._fake_bin(claude="#!/bin/sh\n"), "--effort=high")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("orchestrator model=saved-big", proc.stdout)
+        self.assertIn("effort=high (passed per process)", proc.stdout)
+        self.assertIn("fallback=model-x (code leaves the primary provider)", proc.stdout)
+        self.assertEqual((review / ".model_map.json").read_text(), before)  # preview
+
+    def test_saved_effort_is_used_without_flags(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text('{"high": "h", "fast": "f", "effort": "medium"}')
+        rc, out, _ = self.run_frsr("project")
+        self.assertIn("effort=medium (passed per process)", out)
+        self.assertIn("-c model_reasoning_effort=medium", out)
+
+    def test_effort_config_clears_the_saved_value_in_the_preview(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text('{"high": "h", "fast": "f", "effort": "medium"}')
+        rc, out, _ = self.run_frsr("--effort", "config")
+        self.assertEqual(rc, 0)
+        self.assertIn("reasoning effort=", out)
+        self.assertNotIn("model_reasoning_effort=", out)
+
+    def test_fallback_without_claude_on_path_warns_but_runs(self):
+        rc, out, err = self.run_frsr("--models", "high=big,fast=small", "--fallback", "model-x")
+        self.assertEqual(rc, 0)
+        self.assertIn("fallback=model-x (code leaves the primary provider)", out)
+        self.assertIn("WARNING", err)
+        self.assertIn("'claude' CLI", err)
+
+    def test_fallback_with_claude_on_path_does_not_warn(self):
+        proc = self._run_with_path(self._fake_bin(claude="#!/bin/sh\n"),
+                                   "--models", "high=big,fast=small", "--fallback", "model-x")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("claude", proc.stderr)
+
+    def test_go_saves_effort_and_fallback_and_passes_c_to_codex(self):
+        record = self.tmp / "codex_argv"
+        fakebin = self._fake_bin(
+            codex=f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {record}\n', claude="#!/bin/sh\n")
+        proc = self._run_with_path(fakebin, "--go", "--models", "high=big,fast=small",
+                                   "--effort", "high", "--fallback", "model-x")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        saved = json.loads((self.project / "security-review-codex/.model_map.json").read_text())
+        self.assertEqual(saved, {"high": "big", "fast": "small", "effort": "high",
+                                 "fallback_model": "model-x"})
+        self.assertEqual(record.read_text().splitlines()[:5],
+                         ["exec", "-m", "big", "-c", "model_reasoning_effort=high"])
+
+    def test_go_with_only_fallback_none_updates_just_that_field(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text(
+            '{"high": "h", "fast": "f", "effort": "low", "fallback_model": "model-x"}')
+        fakebin = self._fake_bin(codex="#!/bin/sh\n")
+        proc = self._run_with_path(fakebin, "--go", "--fallback", "none")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads((review / ".model_map.json").read_text()),
+                         {"high": "h", "fast": "f", "effort": "low"})
 
     def test_go_exports_the_orchestrator_model_for_the_run_snapshot(self):
         fakebin = self.tmp / "fakebin"

@@ -15,7 +15,7 @@ die() { echo "frsr: $*" >&2; exit 2; }
 usage() {
   cat <<'HELP'
 Usage:
-  frsr [project] [--models high=<id>,fast=<id>] [options] [-- extra args]
+  frsr [project] [--models high=<id>,fast=<id>] [--effort <level>] [--fallback <id>] [options] [-- extra args]
 
 Options:
   --harness codex              the only supported harness (default)
@@ -33,6 +33,20 @@ Options:
                                is used; with neither, frsr stops. A map written
                                by a pre-5.0 build is ignored. List ids: codex
                                debug models
+  --effort <level>             reasoning effort for the orchestrator and every
+                               worker (one lowercase word, passed to the provider
+                               as is, e.g. "high"); the orchestrator gets
+                               -c model_reasoning_effort=<level>. "config"
+                               clears it (back to the Codex config.toml).
+                               Absent: the saved value stays. Saved with the map
+  --fallback <model-id>        model to switch to when a worker's primary provider
+                               fails (run through the Claude CLI, so code leaves
+                               the primary provider). "none" clears it. Absent:
+                               the saved value stays. Needs `claude` on PATH
+                               --models changes only the tiers; --effort and
+                               --fallback without --models update just their own
+                               field of the saved map (none saved: error).
+                               Any of the three is saved on a --go run.
   --console-cmd <template>     run the project console via this command (may
                                contain spaces, e.g. "docker compose exec -T php
                                bin/console"); exported as FR_SECURITY_CONSOLE_CMD
@@ -71,7 +85,7 @@ if [ $# -ge 1 ]; then
   esac
 fi
 
-HARNESS="codex" ; REVIEW_ROOT="" ; PROJECT_ROOT="$PWD" ; MODELS="" ; CONSOLE_CMD="" ; GO=0 ; DRY=0
+HARNESS="codex" ; REVIEW_ROOT="" ; PROJECT_ROOT="$PWD" ; MODELS="" ; EFFORT="" ; EFFORT_SET=0 ; FALLBACK="" ; FALLBACK_SET=0 ; CONSOLE_CMD="" ; GO=0 ; DRY=0
 PASS=()
 need_val() { [ "$1" -ge 2 ] || die "$2 needs a value"; }
 while [ $# -gt 0 ]; do
@@ -84,6 +98,10 @@ while [ $# -gt 0 ]; do
     --project-root=*) PROJECT_ROOT="${1#*=}"; shift ;;
     --models) need_val $# "$1"; MODELS="$2"; shift 2 ;;
     --models=*) MODELS="${1#*=}"; shift ;;
+    --effort) need_val $# "$1"; EFFORT="$2"; EFFORT_SET=1; shift 2 ;;
+    --effort=*) EFFORT="${1#*=}"; EFFORT_SET=1; shift ;;
+    --fallback) need_val $# "$1"; FALLBACK="$2"; FALLBACK_SET=1; shift 2 ;;
+    --fallback=*) FALLBACK="${1#*=}"; FALLBACK_SET=1; shift ;;
     --console-cmd) need_val $# "$1"; CONSOLE_CMD="$2"; shift 2 ;;
     --console-cmd=*) CONSOLE_CMD="${1#*=}"; shift ;;
     --go|-y) GO=1; shift ;;
@@ -143,19 +161,30 @@ RUN_INFO="$CORE/bin/run_info.py"
 # json_get <key> reads a top-level string from JSON on stdin ("" when absent or null).
 json_get() { python3 -c 'import json,sys; v = json.load(sys.stdin).get(sys.argv[1]); print("" if v is None else v)' "$1"; }
 
-HIGH="" ; FAST=""
-if [ -n "$MODELS" ]; then
-  checked="$(python3 "$RESOLVER" --check --models "$MODELS" 2>&1)" \
-    || die "invalid --models: ${checked#Error: }"
+HIGH="" ; FAST="" ; EFF="" ; FB=""
+# Only the flags the user actually passed: an absent one keeps the saved value.
+SAVE_ARGS=()
+[ -n "$MODELS" ] && SAVE_ARGS+=(--models "$MODELS")
+[ "$EFFORT_SET" = 1 ] && SAVE_ARGS+=(--effort "$EFFORT")
+[ "$FALLBACK_SET" = 1 ] && SAVE_ARGS+=(--fallback "$FALLBACK")
+if [ -n "$MODELS" ] || [ "$EFFORT_SET" = 1 ] || [ "$FALLBACK_SET" = 1 ]; then
+  # --check applies the flags on top of the saved map exactly like the real save
+  # would, so the preview shows the effective values and nothing is written.
+  checked="$(python3 "$RESOLVER" --check --review-root "$REVIEW_ROOT" "${SAVE_ARGS[@]}" 2>&1)" \
+    || die "invalid options: ${checked#Error: }"
   HIGH="$(printf '%s' "$checked" | json_get high)"
   FAST="$(printf '%s' "$checked" | json_get fast)"
+  EFF="$(printf '%s' "$checked" | json_get effort)"
+  FB="$(printf '%s' "$checked" | json_get fallback_model)"
 else
   described="$(python3 "$RESOLVER" --describe --review-root "$REVIEW_ROOT")" \
     || die "could not read the saved model map in $REVIEW_ROOT"
   case "$(printf '%s' "$described" | json_get status)" in
     usable)
       HIGH="$(printf '%s' "$described" | json_get high)"
-      FAST="$(printf '%s' "$described" | json_get fast)" ;;
+      FAST="$(printf '%s' "$described" | json_get fast)"
+      EFF="$(printf '%s' "$described" | json_get effort)"
+      FB="$(printf '%s' "$described" | json_get fallback_model)" ;;
     ignored-pre-5.0) die "the saved map at $REVIEW_ROOT/.model_map.json was written by a pre-5.0 build and is ignored: pass --models high=<id>,fast=<id> (list ids with 'codex debug models')" ;;
     invalid) die "the saved map at $REVIEW_ROOT/.model_map.json is incomplete or unreadable: pass --models high=<id>,fast=<id>" ;;
     *) die "model tiers are not set: pass --models high=<id>,fast=<id> (list ids with 'codex debug models'); no saved map at $REVIEW_ROOT/.model_map.json" ;;
@@ -197,7 +226,16 @@ codex_cfg="$(python3 "$RUN_INFO" --codex-config 2>/dev/null || echo '{}')"
 CFG_MODEL="$(printf '%s' "$codex_cfg" | json_get model)"
 CFG_EFFORT="$(printf '%s' "$codex_cfg" | json_get model_reasoning_effort)"
 CFG_PATH="$(printf '%s' "$codex_cfg" | json_get path)"
-echo "frsr: reasoning effort=${CFG_EFFORT:-unknown} (from ${CFG_PATH:-the Codex config})"
+if [ -n "$EFF" ]; then
+  echo "frsr: effort=$EFF (passed per process)"
+else
+  echo "frsr: reasoning effort=${CFG_EFFORT:-unknown} (from ${CFG_PATH:-the Codex config})"
+fi
+if [ -n "$FB" ]; then
+  echo "frsr: fallback=$FB (code leaves the primary provider)"
+  command -v claude >/dev/null 2>&1 \
+    || echo "frsr: WARNING: fallback=$FB needs the 'claude' CLI, which is not on PATH; the fallback cannot run" >&2
+fi
 if [ -n "$CFG_MODEL" ] && [ "$CFG_MODEL" != "$HIGH" ]; then
   echo "frsr: WARNING: high tier '$HIGH' differs from model = \"$CFG_MODEL\" in $CFG_PATH; check it is the model you mean (list ids: codex debug models)" >&2
 fi
@@ -213,7 +251,9 @@ ARGS="--project-root=$PROJECT_ROOT --review-root=$REVIEW_ROOT"
 # orchestrator process itself needs a capable model (the `high` tier); workers
 # get their own -m per slice from the saved map, inside the dispatcher.
 PROMPT="read and follow $PLUGIN/skills/$CMD/SKILL.md then run it: $ARGS"
-RUN=(codex exec -m "$HIGH" --dangerously-bypass-approvals-and-sandbox "$PROMPT")
+RUN=(codex exec -m "$HIGH")
+[ -n "$EFF" ] && RUN+=(-c "model_reasoning_effort=$EFF")
+RUN+=(--dangerously-bypass-approvals-and-sandbox "$PROMPT")
 if [ "$DRY" = 1 ] || [ "$GO" != 1 ]; then
   echo
   echo "Prepared Codex command (orchestrator runs UNSANDBOXED to spawn workers;"
@@ -224,8 +264,8 @@ if [ "$DRY" = 1 ] || [ "$GO" != 1 ]; then
 fi
 
 command -v codex >/dev/null 2>&1 || die "'codex' not found on PATH"
-if [ -n "$MODELS" ]; then
-  python3 "$RESOLVER" --review-root "$REVIEW_ROOT" --models "$MODELS" >/dev/null \
+if [ ${#SAVE_ARGS[@]} -gt 0 ]; then
+  python3 "$RESOLVER" --review-root "$REVIEW_ROOT" "${SAVE_ARGS[@]}" >/dev/null \
     || die "could not save the model tier map to $REVIEW_ROOT/.model_map.json"
 fi
 # The run snapshot (plan_waves --save-run-info) records this as the orchestrator.
