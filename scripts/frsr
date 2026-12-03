@@ -170,14 +170,21 @@ SAVE_ARGS=()
 if [ -n "$MODELS" ] || [ "$EFFORT_SET" = 1 ] || [ "$FALLBACK_SET" = 1 ]; then
   # --check applies the flags on top of the saved map exactly like the real save
   # would, so the preview shows the effective values and nothing is written.
-  checked="$(python3 "$RESOLVER" --check --review-root "$REVIEW_ROOT" "${SAVE_ARGS[@]}" 2>&1)" \
-    || die "invalid options: ${checked#Error: }"
+  # stdout is the JSON, stderr is diagnostics (a pre-5.0 map warns there while
+  # --models still succeeds): never merge them.
+  errfile="$(mktemp)"
+  if ! checked="$(python3 "$RESOLVER" --check --review-root "$REVIEW_ROOT" "${SAVE_ARGS[@]}" 2>"$errfile")"; then
+    msg="$(cat "$errfile")"; rm -f "$errfile"
+    die "invalid options: ${msg#Error: }"
+  fi
+  [ -s "$errfile" ] && cat "$errfile" >&2
+  rm -f "$errfile"
   HIGH="$(printf '%s' "$checked" | json_get high)"
   FAST="$(printf '%s' "$checked" | json_get fast)"
   EFF="$(printf '%s' "$checked" | json_get effort)"
   FB="$(printf '%s' "$checked" | json_get fallback_model)"
 else
-  described="$(python3 "$RESOLVER" --describe --review-root "$REVIEW_ROOT")" \
+  described="$(python3 "$RESOLVER" --describe --review-root "$REVIEW_ROOT" 2>/dev/null)" \
     || die "could not read the saved model map in $REVIEW_ROOT"
   case "$(printf '%s' "$described" | json_get status)" in
     usable)
@@ -233,6 +240,7 @@ else
 fi
 if [ -n "$FB" ]; then
   echo "frsr: fallback=$FB (code leaves the primary provider)"
+  echo "frsr: CAVEAT: fallback workers run through the Claude CLI WITHOUT the Codex sandbox and send project code to a second provider; the primary workers stay sandboxed and offline"
   command -v claude >/dev/null 2>&1 \
     || echo "frsr: WARNING: fallback=$FB needs the 'claude' CLI, which is not on PATH; the fallback cannot run" >&2
 fi
@@ -247,7 +255,8 @@ ARGS="--project-root=$PROJECT_ROOT --review-root=$REVIEW_ROOT"
 
 # Codex has no headless "invoke skill by name"; drive the installed SKILL by
 # path. The orchestrator must run UNSANDBOXED to spawn worker processes; the
-# workers it launches stay `-s workspace-write` sandboxed + offline. The
+# workers it launches stay `-s workspace-write` sandboxed + offline (fallback
+# workers, when a fallback is set, do not: see the caveat printed above). The
 # orchestrator process itself needs a capable model (the `high` tier); workers
 # get their own -m per slice from the saved map, inside the dispatcher.
 PROMPT="read and follow $PLUGIN/skills/$CMD/SKILL.md then run it: $ARGS"
@@ -257,7 +266,11 @@ RUN+=(--dangerously-bypass-approvals-and-sandbox "$PROMPT")
 if [ "$DRY" = 1 ] || [ "$GO" != 1 ]; then
   echo
   echo "Prepared Codex command (orchestrator runs UNSANDBOXED to spawn workers;"
-  echo "the workers it spawns stay sandboxed + offline). Review, then add --go to run:"
+  if [ -n "$FB" ]; then
+    echo "the primary workers stay sandboxed + offline, the fallback ones do not). Review, then add --go to run:"
+  else
+    echo "the workers it spawns stay sandboxed + offline). Review, then add --go to run:"
+  fi
   echo
   printf '  '; printf '%q ' "${RUN[@]}"; echo
   exit 0

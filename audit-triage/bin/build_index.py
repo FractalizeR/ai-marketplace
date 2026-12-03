@@ -749,6 +749,12 @@ def collect_related(verify_dir: Path, grouping: dict) -> tuple[dict[str, str], l
     return related, orphans
 
 
+def _quote(line: str) -> str:
+    """A verifier-written line as a blockquote line: it can never start an INDEX
+    heading or section, whatever it contains."""
+    return f"> {line}" if line.strip() else ">"
+
+
 def _related_count(text: str) -> int:
     return sum(1 for line in text.splitlines() if _BULLET_RE.match(line)) or 1
 
@@ -943,7 +949,8 @@ def emit_index(
         ]
         for u in sorted(related, key=lambda u: (sidecars.get(u, {}).get("unit_file") or u)):
             label = sidecars.get(u, {}).get("unit_file") or u
-            lines += [f"### `{label}` (unit `{u}`)", "", related[u], ""]
+            lines += [f"### `{label}` (unit `{u}`)", ""]
+            lines += [_quote(l) for l in related[u].splitlines()] + [""]
 
     # 7. Traceability.
     lines += [

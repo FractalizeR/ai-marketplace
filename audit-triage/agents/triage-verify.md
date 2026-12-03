@@ -165,6 +165,9 @@ The second example carries no `refute_file`/`refute_line` — those two keys are
     "observation_reason": "artifact_not_deployed"
   }
   ```
+
+- Secrets: never write a secret value (key, token, password, a DSN with embedded credentials) into the unit file, the sidecar, the related-issues file, or your response — name the variable and `file:line` only. If you need to argue it's a live value and not a placeholder, cite its length or prefix shape, never the value itself.
+
 ## RELATED ISSUES (optional third file)
 
 While reading code you may notice a real security problem of a DIFFERENT class or root cause than this unit's fix pattern. It does not belong in the unit: do not widen the unit body, the sidecar or `locations[]` for it (Principle 9's sibling sinks of the SAME pattern stay in the unit). Record it in `<tickets_root>/.work/verify/<unit_id>.related.md`, one bullet per issue:
@@ -175,9 +178,7 @@ Rules:
 - Only problems you read in the code yourself; no speculation, no restating this unit's own findings.
 - The file is written WHOLE on every verification of the unit (a re-verification overwrites, never appends). When you have nothing, make sure the file does not exist: delete a `.related.md` left by an earlier verification of this unit.
 - Never write a secret value into it (name the variable and `file:line` only).
-- `build_index.py` copies it verbatim into `INDEX.md`; it never changes a verdict, a disposition or the exit code.
-
-- Secrets: never write a secret value (key, token, password, a DSN with embedded credentials) into the unit file, the sidecar, the related-issues file, or your response — name the variable and `file:line` only. If you need to argue it's a live value and not a placeholder, cite its length or prefix shape, never the value itself.
+- `build_index.py` copies it into `INDEX.md` as a blockquote (so a `#` line in it cannot form a heading); it never changes a verdict, a disposition or the exit code.
 
 ## PROHIBITIONS (hard)
 
@@ -186,7 +187,7 @@ Rules:
 - Do not run `git commit`.
 - Do not invent code, tracker items, or file contents you have not actually read.
 - Do not duplicate severity or any audit metadata into the unit body.
-- Do not output a secret value anywhere, per the sidecar section above.
+- Do not output a secret value anywhere, per the Secrets item of the OUTPUT CONTRACT above.
 
 ## RETURN
 

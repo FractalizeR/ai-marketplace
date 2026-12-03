@@ -227,6 +227,52 @@ class FrsrTests(unittest.TestCase):
             self.assertIn("pre-5.0", err)
             self.assertNotIn("no saved map", err)
 
+    def _pre50_map(self):
+        review = self.project / "security-review-codex"
+        review.mkdir(exist_ok=True)
+        (review / ".model_map.json").write_text(
+            '{"high": "x", "fast": "x", "provenance": "cli"}')
+        return review
+
+    def test_models_over_a_pre_5_0_map_previews_and_shows_the_warning(self):
+        self._pre50_map()
+        rc, out, err = self.run_frsr("--models", "high=big,fast=small")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("models high=big fast=small", out)
+        self.assertIn("pre-5.0", err)
+
+    def test_go_with_models_over_a_pre_5_0_map_replaces_it(self):
+        review = self._pre50_map()
+        fakebin = self._fake_bin(codex="#!/bin/sh\n")
+        proc = self._run_with_path(fakebin, "--go", "--models", "high=big,fast=small")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        saved = (review / ".model_map.json").read_text()
+        self.assertIn('"high": "big"', saved)
+        self.assertNotIn("provenance", saved)
+
+    def test_models_over_a_broken_map_is_accepted(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text("{broken")
+        rc, out, err = self.run_frsr("--models", "high=big,fast=small")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("models high=big fast=small", out)
+
+    def test_effort_over_a_pre_5_0_map_says_it_is_ignored(self):
+        self._pre50_map()
+        rc, _, err = self.run_frsr("--effort", "high")
+        self.assertEqual(rc, 2)
+        self.assertIn("pre-5.0", err)
+        self.assertNotIn("there is none", err)
+
+    def test_fallback_preview_states_the_sandbox_caveat(self):
+        rc, out, _ = self.run_frsr("--models", "high=big,fast=small", "--fallback", "model-x")
+        self.assertEqual(rc, 0)
+        self.assertIn("WITHOUT the Codex sandbox", out)
+        self.assertIn("fallback ones do not", out)
+        rc, out, _ = self.run_frsr("--models", "high=big,fast=small")
+        self.assertNotIn("WITHOUT the Codex sandbox", out)
+
     def test_go_saves_map_with_real_resolver_then_execs_codex(self):
         fakebin = self.tmp / "fakebin"
         fakebin.mkdir()

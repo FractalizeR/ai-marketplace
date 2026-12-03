@@ -56,6 +56,21 @@ EFFORT_CLEAR = "config"
 FALLBACK_CLEAR = "none"
 
 
+def model_id_problem(value: str) -> str | None:
+    """Why a model id cannot be passed to a worker command, else None.
+
+    Ids end up inside a shell command template: quotes and backslashes break the
+    quoting, a leading '-' would be read as an option.
+    """
+    if any(ch.isspace() for ch in value):
+        return "a model id has no whitespace"
+    if any(ch in value for ch in "'\"`\\"):
+        return "a model id has no quotes or backslashes"
+    if value.startswith("-"):
+        return "a model id does not start with '-'"
+    return None
+
+
 class _Unset:
     """Sentinel: the flag was not given, keep the saved value."""
 
@@ -141,7 +156,8 @@ def inspect_tier_map_file(path: Path) -> tuple[str, TierMap | None]:
         return "invalid", None
     if not isinstance(data, dict):
         return "invalid", None
-    if not all(isinstance(data.get(t), str) and data[t] for t in TIERS):
+    if not all(isinstance(data.get(t), str) and data[t] and model_id_problem(data[t]) is None
+               for t in TIERS):
         return "invalid", None
     if "provenance" in data:
         return "ignored-pre-5.0", None
@@ -151,7 +167,7 @@ def inspect_tier_map_file(path: Path) -> tuple[str, TierMap | None]:
     fallback = data.get("fallback_model")
     if fallback is not None and not (
             isinstance(fallback, str) and fallback
-            and not any(ch.isspace() for ch in fallback)):
+            and model_id_problem(fallback) is None):
         return "invalid", None
     return "usable", TierMap.from_dict(data)
 
@@ -189,6 +205,9 @@ def parse_cli_models(spec: str) -> TierMap:
             raise ResolverError(f"duplicate --models key {key!r}")
         if not value:
             raise ResolverError(f"empty value for --models key {key!r}")
+        problem = model_id_problem(value)
+        if problem:
+            raise ResolverError(f"invalid --models value for {key!r} ({value!r}): {problem}")
         out[key] = value
     missing = [t for t in TIERS if t not in out]
     if missing:
@@ -218,8 +237,9 @@ def parse_cli_fallback(spec: str) -> str | None:
             f"empty --fallback; pass a model id, or '{FALLBACK_CLEAR}' to clear it")
     if spec == FALLBACK_CLEAR:
         return None
-    if any(ch.isspace() for ch in spec):
-        raise ResolverError(f"invalid --fallback {spec!r}: a model id has no whitespace")
+    problem = model_id_problem(spec)
+    if problem:
+        raise ResolverError(f"invalid --fallback {spec!r}: {problem}")
     return spec
 
 
@@ -227,15 +247,23 @@ def compute(*, review_root: Path | None, models: str | None = None,
             effort=UNSET, fallback=UNSET) -> TierMap:
     """The map a real run would use, without writing. `effort`/`fallback` are
     already-parsed values (None clears, UNSET keeps the saved one)."""
-    saved = load_persisted(review_root) if review_root is not None else None
+    status, saved = (inspect_persisted(review_root) if review_root is not None
+                     else ("absent", None))
+    if status == "ignored-pre-5.0":
+        load_tier_map_file(_model_map_path(Path(review_root)))  # prints the warning
     if models is not None:
         base = parse_cli_models(models)
         if saved is not None:
             base = TierMap(base.high, base.fast, saved.effort, saved.fallback_model)
     elif saved is None:
         if effort is not UNSET or fallback is not UNSET:
+            what = {
+                "absent": "there is none",
+                "invalid": "the saved map is incomplete, unreadable or holds an invalid value",
+                "ignored-pre-5.0": "the saved map was written by a pre-5.0 build and is ignored",
+            }[status]
             raise ResolverError(
-                "--effort/--fallback update a saved map, and there is none; "
+                f"--effort/--fallback update a saved map, and {what}; "
                 "set the tiers first with --models high=<id>,fast=<id>")
         raise ResolverError(MISSING_MODELS_HINT)
     else:
