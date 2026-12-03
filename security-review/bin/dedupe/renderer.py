@@ -26,6 +26,7 @@ from .models import (
     normalize_discovered_via,
 )
 from .reflow import reflow_markdown
+from .run_attribution import RunContext, render_lines as render_slice_lines
 
 
 # ---------------------------------------------------------------------------
@@ -857,19 +858,23 @@ def render_summary(
     )
     lines.extend(coverage_lines)
     # The estimate is priced on Anthropic tiers; a Codex run's cost is unrelated.
-    if run_info is None or run_info.harness != "codex":
+    ctx = RunContext.coerce(run_info)
+    if ctx is None or ctx.info is None or ctx.info.harness != "codex":
         from .cost import render_cost_block
         lines.extend(render_cost_block(cost))
     return "\n".join(lines)
 
 
-def _render_run_block(run_info) -> list[str]:
+def _render_run_block(run_ctx) -> list[str]:
     """`## Run` — what produced this report, read from the run snapshot
-    (`run_info.RunInfo`). None → no block (library callers); an empty snapshot
-    (missing or unreadable file) → a "not recorded" line, so an old review root
-    re-deduped says so. Tier waves are the planned ones, not a record of what ran."""
-    if run_info is None:
+    (`run_info.RunInfo`) and, for a Codex run, the dispatch journal. None → no
+    block (library callers); an empty snapshot (missing or unreadable file) → a
+    "not recorded" line, so an old review root re-deduped says so. Tier waves
+    are the planned ones; the `Executed` lines are what the journal recorded."""
+    run_ctx = RunContext.coerce(run_ctx)
+    if run_ctx is None or run_ctx.info is None:
         return []
+    run_info, slices = run_ctx.info, run_ctx.slices
     lines = ["## Run", ""]
     if not run_info.is_recorded():
         lines += ["- Run metadata: not recorded (run_info.json from wave planning is missing or unreadable)", ""]
@@ -886,10 +891,16 @@ def _render_run_block(run_info) -> list[str]:
         waves = run_info.tier_waves.get(tier.lower()) or []
         suffix = f" — {', '.join(waves)}" if waves else ""
         lines.append(f"- {tier} tier: {model}{alias}{suffix}")
+    if slices is not None and slices.slices:
+        lines.extend(render_slice_lines(slices))
     if run_info.harness == "codex":
-        effort = run_info.reasoning_effort
-        cfg = f"; config model {run_info.config_model}" if run_info.config_model else ""
-        lines.append(f"- Reasoning effort: {effort} (Codex config.toml{cfg})")
+        passed = slices.efforts_passed() if slices is not None else []
+        if passed:
+            lines.append(f"- Reasoning effort: {', '.join(passed)} (passed per process)")
+        else:
+            effort = run_info.reasoning_effort
+            cfg = f"; config model {run_info.config_model}" if run_info.config_model else ""
+            lines.append(f"- Reasoning effort: {effort} (Codex config.toml{cfg})")
     lines.append("")
     return lines
 

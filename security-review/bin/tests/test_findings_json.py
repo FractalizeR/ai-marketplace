@@ -588,6 +588,93 @@ class RunSnapshotCliTests(_CliFixture, unittest.TestCase):
             self.assertIn("- Fast tier: sonnet (Claude Code alias)\n", report)
             self.assertNotIn("Reasoning effort", report)
 
+    def _journal(self, tmpdir: Path, data) -> None:
+        text = data if isinstance(data, str) else json.dumps(data)
+        (tmpdir / "dispatch_log.json").write_text(text, encoding="utf-8")
+
+    @staticmethod
+    def _attempt(kind="primary", model="model-a", effort="high", outcome="ok"):
+        return {"kind": kind, "model": model, "effort": effort, "returncode": 0, "outcome": outcome}
+
+    def _entry(self, attempts, tier="high", known=True):
+        return {"tier": tier, "requested_model": "model-a", "model_known": known,
+                "custom_template": not known, "pass": 1, "attempts": attempts,
+                "outcome": attempts[-1]["outcome"]}
+
+    def test_journal_adds_executed_lines_effort_and_run_slices(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            self._mk_sliced_waves(tmpdir)
+            self._snapshot(tmpdir, _CODEX_SNAPSHOT)
+            self._journal(tmpdir, {"schema_version": 1, "slices": {
+                "W1_PART1": self._entry([self._attempt(outcome="refused"),
+                                         self._attempt("fallback", "model-c", None)]),
+                "W2_PART1": self._entry([self._attempt(outcome="crash")]),
+            }})
+            self._run_cli(tmpdir)
+            report, payload = self._outputs(tmpdir)
+            self.assertIn("saved by fallback model model-c (W1_PART1)", report)
+            self.assertIn("- Reasoning effort: high (passed per process)", report)
+            self.assertNotIn("Codex config.toml", report)
+            self.assertIn("recovered after the dispatcher (W2_PART1)", " ".join(report.split()))
+            slices = payload["run"]["slices"]
+            self.assertTrue(slices["W1_PART1"]["fallback_used"])
+            self.assertEqual(slices["W2_PART1"]["outcome"], "recovered")
+            self.assertEqual(payload["run"]["reasoning_effort"], "high")
+            self.assertEqual(payload["schema_version"], 1)
+
+    def test_no_journal_keeps_config_effort_line_and_no_slices(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            self._mk_sliced_waves(tmpdir)
+            self._snapshot(tmpdir, _CODEX_SNAPSHOT)
+            self._run_cli(tmpdir)
+            report, payload = self._outputs(tmpdir)
+            self.assertIn("- Reasoning effort: high (Codex config.toml; config model big)", report)
+            self.assertNotIn("Executed", report)
+            self.assertNotIn("slices", payload["run"])
+
+    def test_journal_ignored_for_a_claude_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            self._mk_sliced_waves(tmpdir)
+            self._snapshot(tmpdir, {
+                "plugin_version": "9.1.0", "harness": "claude",
+                "models": {"orchestrator": "unknown", "high": "opus", "fast": "sonnet"},
+                "tier_waves": {"high": ["W1"]},
+            })
+            self._journal(tmpdir, {"schema_version": 1, "slices": {
+                "W1_PART1": self._entry([self._attempt()])}})
+            self._run_cli(tmpdir)
+            report, payload = self._outputs(tmpdir)
+            self.assertNotIn("Executed", report)
+            self.assertNotIn("slices", payload["run"])
+
+    def test_invalid_journal_warns_and_renders_as_before(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            self._mk_sliced_waves(tmpdir)
+            self._snapshot(tmpdir, _CODEX_SNAPSHOT)
+            self._journal(tmpdir, "{broken")
+            proc = self._run_cli(tmpdir)
+            self.assertIn("dispatch_log.json", proc.stderr)
+            report, payload = self._outputs(tmpdir)
+            self.assertIn("(Codex config.toml", report)
+            self.assertNotIn("slices", payload["run"])
+
+    def test_rerun_with_journal_is_byte_identical(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            self._mk_sliced_waves(tmpdir)
+            self._snapshot(tmpdir, _CODEX_SNAPSHOT)
+            self._journal(tmpdir, {"schema_version": 1, "slices": {
+                "W1_PART1": self._entry([self._attempt()])}})
+            self._run_cli(tmpdir)
+            first = (tmpdir / FINDINGS_JSON_NAME).read_bytes(), (tmpdir / "REPORT.md").read_bytes()
+            self._run_cli(tmpdir)
+            second = (tmpdir / FINDINGS_JSON_NAME).read_bytes(), (tmpdir / "REPORT.md").read_bytes()
+            self.assertEqual(first, second)
+
     def test_rerun_with_snapshot_is_byte_identical(self):
         with tempfile.TemporaryDirectory() as td:
             tmpdir = Path(td)

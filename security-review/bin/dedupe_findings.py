@@ -42,6 +42,7 @@ from dedupe.models import FLAG_PARSE_FAILED  # noqa: E402
 from dedupe.parser import _derive_slice_id, parse_wave  # noqa: E402
 from dedupe.pipeline import attach_side_records, dedupe  # noqa: E402
 from dedupe.renderer import _write_reflowed, render_report, write_split_report  # noqa: E402
+from dedupe import run_attribution  # noqa: E402
 import run_info  # noqa: E402
 import secret_values  # noqa: E402
 import validate_context as _vc  # noqa: E402
@@ -463,13 +464,23 @@ def main(argv: list[str] | None = None) -> int:
         else review_root / "dispatch_gaps.json"
     )
     paths = collect_input_paths(args.input, args.input_glob)
-    dispatch_gap_lines = read_dispatch_gaps(dispatch_gaps_path, _parsed_wave_slice_ids(paths))
+    parsed_slice_ids = _parsed_wave_slice_ids(paths)
+    dispatch_gap_lines = read_dispatch_gaps(dispatch_gaps_path, parsed_slice_ids)
     incomplete = bool(dispatch_gap_lines)
     waves_plan = load_waves_plan(args.waves_plan)
     recon_gap_lines = read_recon_gaps(review_root, waves_plan)
     # Snapshot from wave planning, never re-derived here: dedupe is re-run after
     # triage from whatever tree the user has, which must not re-attribute the run.
-    run = run_info.load(review_root / run_info.RUN_INFO_NAME) or run_info.RunInfo()
+    run_snapshot = run_info.load(review_root / run_info.RUN_INFO_NAME) or run_info.RunInfo()
+    # The dispatch journal belongs to Codex runs only: a Claude run into a review
+    # root that Codex used before must not inherit its models.
+    journal = (
+        run_attribution.load_dispatch_log(review_root) if run_snapshot.harness == "codex" else None
+    )
+    run = run_attribution.RunContext(
+        info=run_snapshot,
+        slices=run_attribution.summarize(journal, parsed_slice_ids) if journal else None,
+    )
     # Values of the audited project's secrets, so that every copy a worker made
     # renders as `<redacted>` and hashes like a compliant worker's snippet.
     # Without the right --project-root only the credential patterns apply.
