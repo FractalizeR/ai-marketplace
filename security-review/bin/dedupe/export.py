@@ -42,6 +42,7 @@ import json
 from pathlib import Path
 
 from .models import Finding, HardeningNote, MergedFinding, NeedsValidation
+from .run_attribution import RunContext
 
 SCHEMA_VERSION = 1
 
@@ -182,8 +183,13 @@ def build_findings_export(
     payload = {"schema_version": SCHEMA_VERSION}
     # Additive, so schema_version stays: consumers read only the three lists.
     # It comes from the run snapshot file, keeping rule 2 (no run-to-run drift).
-    if run_info is not None:
-        payload["run"] = run_info.as_dict()
+    # `run.slices` (dispatch journal) sits next to the snapshot's own keys; the
+    # snapshot's as_dict() stays exactly what run_info.json holds.
+    ctx = RunContext.coerce(run_info)
+    if ctx is not None and ctx.info is not None:
+        payload["run"] = ctx.info.as_dict()
+        if ctx.slices is not None and ctx.slices.slices:
+            payload["run"]["slices"] = ctx.slices.as_dict()
     payload["confirmed"] = confirmed
     payload["needs_validation"] = needs_validation
     payload["hardening"] = hardening

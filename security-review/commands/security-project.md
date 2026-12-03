@@ -211,6 +211,8 @@ rm -f "<REVIEW_ROOT>/recon_gaps.json"
 rm -f "<REVIEW_ROOT>/run_info.json"
 # Dispatch gaps of a previous run (a stale file would mark this run's report INCOMPLETE)
 rm -f "<REVIEW_ROOT>/dispatch_gaps.json"
+# Dispatch journal of a previous run (slice ids repeat between runs; a stale file would attribute this run to the old models)
+rm -f "<REVIEW_ROOT>/dispatch_log.json"
 ```
 
 `<REVIEW_ROOT>/REPORT.md` and `<REVIEW_ROOT>/REPORT/` (split detail) are **not cleaned** — dedupe rewrites them at the dedup step.
