@@ -7,6 +7,8 @@ simulates exit/write behaviour; no real `codex` binary is invoked.
 from __future__ import annotations
 
 import json
+import os
+import re
 import sys
 import tempfile
 import threading
@@ -17,6 +19,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from shared.contracts import (  # noqa: E402
+    WAVE_TEMPLATE_FIELDS,
+    AdapterConfigError,
     DispatchConfigError,
     DispatchGapError,
     Roots,
@@ -512,19 +516,19 @@ class RegressionFixTests(unittest.TestCase):
 
         captured = {}
 
-        def fake_run(argv, **kwargs):
-            captured.update(kwargs)
+        class FakePopen:
+            returncode = 0
 
-            class _P:
-                returncode = 0
-                stdout = ""
-                stderr = ""
+            def __init__(self, argv, **kwargs):
+                captured.update(kwargs)
 
-            return _P()
+            def communicate(self, timeout=None):
+                return "", ""
 
-        with mock.patch.object(dp.subprocess, "run", fake_run):
+        with mock.patch.object(dp.subprocess, "Popen", FakePopen):
             dp.default_runner(["echo", "hi"], 5)
         self.assertEqual(captured.get("stdin"), _sp.DEVNULL)
+        self.assertTrue(captured.get("start_new_session"))
 
     def test_clean_run_removes_stale_gaps_file(self):
         # A stale dispatch_gaps.json from a prior allow-gaps run must be cleared by
@@ -741,6 +745,480 @@ class PassDispatchTests(unittest.TestCase):
         out = dp.merge_dispatch_gaps(old, [G()], {"A", "B"}, {"B"})
         self.assertEqual([e["slice_id"] for e in out], ["A", "B"])
         self.assertEqual(out[1]["reason"], "crash")
+
+
+REAL_ADAPTER = Path(__file__).resolve().parents[3] / "harness" / "codex" / "adapter.json"
+MARKER = "This content was flagged for possible cybersecurity risk"
+
+
+def sid_of(argv):
+    return re.search(r"slice_id=(\S+)", " ".join(argv)).group(1)
+
+
+def write_wave(roots, sid, body="# findings\n"):
+    wp = dp.wave_output_path(roots, sid)
+    wp.parent.mkdir(parents=True, exist_ok=True)
+    wp.write_text(body, encoding="utf-8")
+
+
+class AdapterInvocationTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        self._out, self._err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+
+    def tearDown(self):
+        sys.stdout, sys.stderr = self._out, self._err
+
+    def _inputs(self, d: Path, tier_map=TM, plan=None):
+        plan = plan or [make_slice("W1_PART1"), make_slice("W3_PART1", model="sonnet")]
+        (d / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        (d / "mm.json").write_text(json.dumps(tier_map.as_dict()), encoding="utf-8")
+        return ["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
+                "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+                "--core-root", str(d / "core")]
+
+    def test_real_adapter_formats_with_mode_and_effort(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            tm = TierMap.from_dict({"high": "model-a", "fast": "model-b", "effort": "high"})
+            seen = []
+
+            def runner(argv, timeout):
+                seen.append(list(argv))
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            rc = dp.main(self._inputs(d, tm) + ["--adapter", str(REAL_ADAPTER)], runner=runner)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(seen), 2)
+            argv = seen[0]
+            self.assertEqual(argv[:3], ["codex", "exec", "-m"])
+            self.assertEqual(argv[3], "model-a")
+            i = argv.index("-c")
+            self.assertEqual(argv[i + 1], "model_reasoning_effort=high")
+            self.assertIn("mode=project", argv[-1])
+            self.assertEqual(argv[argv.index("-o") + 1],
+                             str(d / "review" / "captures" / "W1_PART1.capture.txt"))
+            self.assertEqual(seen[1][3], "model-b")
+
+    def test_real_adapter_without_effort_has_no_c_flag(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            seen = []
+
+            def runner(argv, timeout):
+                seen.append(list(argv))
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            dp.main(self._inputs(d) + ["--adapter", str(REAL_ADAPTER)], runner=runner)
+            self.assertNotIn("-c", seen[0])
+            self.assertNotIn("", seen[0])
+
+    def test_adapter_fields_are_all_supported_by_builder(self):
+        data = json.loads(REAL_ADAPTER.read_text(encoding="utf-8"))
+        for key in ("worker_invocation", "fallback_invocation"):
+            dp.validate_wave_template(data[key], key)
+        roots = make_roots(Path("/x"))
+        b = dp.make_wave_command_builder(data["worker_invocation"], "low")
+        argv = b(make_slice("W1_PART1"), "model-a", roots, Path("/x/cap"))
+        self.assertIn("model_reasoning_effort=low", argv)
+
+    def test_no_adapter_no_override_exit2_runner_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            calls = []
+            rc = dp.main(self._inputs(d) + ["--adapter", str(d / "absent.json")],
+                         runner=lambda a, t: calls.append(a))
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [])
+
+    def test_timeout_flag_is_gone(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            with self.assertRaises(SystemExit) as cm:
+                dp.main(self._inputs(d) + ["--timeout", "480"], runner=lambda a, t: None)
+            self.assertEqual(cm.exception.code, 2)
+
+    def test_cli_passes_safety_ceiling(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            rec = []
+
+            def runner(argv, timeout):
+                rec.append(timeout)
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            dp.main(self._inputs(d) + ["--worker-cmd-template",
+                                       "worker slice_id={slice_id} {model}"], runner=runner)
+            self.assertEqual(set(rec), {dp.WORKER_SAFETY_CEILING_S})
+
+    def test_unknown_placeholder_exits2_before_deleting_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            roots = make_roots(d)
+            write_wave(roots, "W1_PART1", "# earlier run\n")
+            calls = []
+            rc = dp.main(self._inputs(d) + ["--worker-cmd-template", "worker {nope}"],
+                         runner=lambda a, t: calls.append(a))
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [])
+            self.assertTrue(dp.wave_output_path(roots, "W1_PART1").exists())
+
+    def test_bad_adapter_template_is_adapter_config_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.json"
+            p.write_text(json.dumps({"worker_invocation": "w {bogus}"}), encoding="utf-8")
+            with self.assertRaises(AdapterConfigError):
+                dp.load_adapter(p)
+            p.write_text("not json", encoding="utf-8")
+            with self.assertRaises(AdapterConfigError):
+                dp.load_adapter(p)
+        self.assertIn("effort_args", WAVE_TEMPLATE_FIELDS)
+
+    def test_override_wins_and_is_journaled_custom(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+
+            def runner(argv, timeout):
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            rc = dp.main(self._inputs(d) + [
+                "--adapter", str(d / "absent.json"),
+                "--worker-cmd-template", "worker slice_id={slice_id}"], runner=runner)
+            self.assertEqual(rc, 0)
+            log = json.loads((d / "review" / "dispatch_log.json").read_text())
+            e = log["slices"]["W1_PART1"]
+            self.assertTrue(e["custom_template"])
+            self.assertFalse(e["model_known"])
+            self.assertEqual(e["attempts"][0]["effort"], None)
+            self.assertEqual(e["requested_model"], "HIGH-ID")
+            self.assertEqual(e["tier"], "high")
+            self.assertEqual(e["outcome"], "ok")
+
+    def test_journal_model_known_and_effort_with_real_adapter(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            tm = TierMap.from_dict({"high": "model-a", "fast": "model-b", "effort": "xhigh"})
+
+            def runner(argv, timeout):
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            dp.main(self._inputs(d, tm) + ["--adapter", str(REAL_ADAPTER)], runner=runner)
+            e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
+            self.assertTrue(e["model_known"])
+            self.assertFalse(e["custom_template"])
+            self.assertEqual(e["attempts"][0]["effort"], "xhigh")
+            self.assertEqual(e["pass"], 1)
+
+    def test_journal_merge_by_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            path = d / "dispatch_log.json"
+
+            def e(o):
+                return {"outcome": o, "attempts": []}
+
+            dp.merge_dispatch_log(path, {"A", "B", "C"}, {"A": e("ok"), "B": e("crash")})
+            dp.merge_dispatch_log(path, {"A", "B", "C"}, {"C": e("ok")})
+            slices = json.loads(path.read_text())["slices"]
+            self.assertEqual(set(slices), {"A", "B", "C"})
+            dp.merge_dispatch_log(path, {"A", "C"}, {"A": e("timeout")})
+            slices = json.loads(path.read_text())["slices"]
+            self.assertEqual(set(slices), {"A", "C"})
+            self.assertEqual(slices["A"]["outcome"], "timeout")
+            dp.merge_dispatch_log(path, {"A"}, {})
+            dp.merge_dispatch_log(path, set(), {})
+            self.assertFalse(path.exists())
+
+    def test_journal_write_failure_is_warning_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots = make_roots(Path(d))
+            bad = Path(d) / "afile"
+            bad.write_text("x")
+            report = dp.dispatch_waves(
+                [make_slice("W1_PART1")], TM, roots=roots, command_builder=wave_cb,
+                runner=writing_runner(roots, success_ids={"W1_PART1"}),
+                log_path=bad / "dispatch_log.json")
+            self.assertTrue(report.all_present)
+
+
+class DefaultRunnerProcessTests(unittest.TestCase):
+    def _wait_dead(self, pid):
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.1)
+        return False
+
+    def test_timeout_kills_grandchild(self):
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = Path(d) / "pid"
+            code = (
+                "import subprocess,sys,time\n"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])\n"
+                f"open({str(pidfile)!r},'w').write(str(p.pid))\n"
+                "time.sleep(60)\n"
+            )
+            t0 = time.time()
+            result = dp.default_runner([sys.executable, "-c", code], 1.5)
+            self.assertLess(time.time() - t0, 20)
+            self.assertTrue(result.timed_out)
+            self.assertIsNone(result.returncode)
+            gc = int(pidfile.read_text())
+            self.assertTrue(self._wait_dead(gc))
+
+    def test_pipe_held_by_escaped_grandchild_does_not_hang(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            pidfile = Path(d) / "pid"
+            code = (
+                "import subprocess,sys,time\n"
+                "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'],"
+                "start_new_session=True)\n"
+                f"open({str(pidfile)!r},'w').write(str(p.pid))\n"
+                "time.sleep(60)\n"
+            )
+            try:
+                with mock.patch.object(dp, "_POST_KILL_DRAIN_S", 0.5):
+                    t0 = time.time()
+                    result = dp.default_runner([sys.executable, "-c", code], 1.5)
+                self.assertLess(time.time() - t0, 20)
+                self.assertTrue(result.timed_out)
+                self.assertEqual(result.stdout, "")
+            finally:
+                if pidfile.exists():
+                    try:
+                        os.kill(int(pidfile.read_text()), 9)
+                    except OSError:
+                        pass
+
+    def test_normal_run_collects_output(self):
+        result = dp.default_runner([sys.executable, "-c", "print('hi')"], 20)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "hi"))
+
+
+def fb_cb(slice, model_id, roots, cap):
+    return ["fallback", slice["slice_id"], model_id, str(cap or "")]
+
+
+class RefusalFallbackTests(unittest.TestCase):
+    def _run(self, d, plan, primary, fallback=None, tm=TM, fb_model=None, **kw):
+        roots = Roots(Path(d) / "proj", Path(d) / "review", Path(d) / "core",
+                      Path(d) / "review" / "captures")
+        calls = []
+
+        def runner(argv, timeout):
+            calls.append(list(argv))
+            fn = fallback if argv[0] == "fallback" else primary
+            return fn(roots, argv)
+
+        report = dp.dispatch_waves(
+            plan, tm, roots=roots, command_builder=wave_cb, runner=runner, strict=False,
+            fallback_builder=fb_cb if fb_model else None, fallback_model=fb_model, **kw)
+        return roots, report, calls
+
+    @staticmethod
+    def refuse(stderr_tail=MARKER, rc=1, stdout=""):
+        return lambda roots, argv: RunResult(rc, stdout, "noise\n" + stderr_tail, False)
+
+    @staticmethod
+    def ok(roots, argv):
+        write_wave(roots, argv[1])
+        return RunResult(0, "fb-out", "", False)
+
+    def _journal(self, roots, sid="W1_PART1"):
+        return json.loads((roots.review_root / "dispatch_log.json").read_text())["slices"][sid]
+
+    def test_refusal_with_fallback_retries_once_and_succeeds(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], self.refuse(), self.ok, fb_model="model-fb")
+            self.assertTrue(report.all_present)
+            self.assertEqual([c[0] for c in calls], ["worker", "fallback"])
+            self.assertEqual(calls[1][2], "model-fb")
+            e = self._journal(roots)
+            self.assertEqual([a["kind"] for a in e["attempts"]], ["primary", "fallback"])
+            self.assertEqual(e["attempts"][0]["outcome"], "refused")
+            self.assertEqual(e["attempts"][1]["outcome"], "ok")
+            self.assertIsNone(e["attempts"][1]["effort"])
+            self.assertEqual(e["attempts"][1]["model"], "model-fb")
+            self.assertFalse((roots.review_root / "dispatch_gaps.json").exists())
+
+    def test_capture_deleted_before_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            seen = {}
+
+            def primary(roots, argv):
+                Path(argv[3]).write_text("", encoding="utf-8")
+                return RunResult(1, "", MARKER, False)
+
+            def fallback(roots, argv):
+                seen["cap_exists"] = Path(argv[3]).exists()
+                return self.ok(roots, argv)
+
+            self._run(d, [make_slice("W1_PART1")], primary, fallback, fb_model="model-fb")
+            self.assertFalse(seen["cap_exists"])
+
+    def test_refusal_without_fallback_is_refused_gap(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(d, [make_slice("W1_PART1")], self.refuse())
+            self.assertEqual(report.gaps[0].gap_reason, "refused")
+            self.assertEqual(len(calls), 1)
+            gaps = json.loads((roots.review_root / "dispatch_gaps.json").read_text())
+            self.assertEqual(gaps[0]["reason"], "refused")
+
+    def test_fallback_failure_is_gap_with_both_attempts(self):
+        with tempfile.TemporaryDirectory() as d:
+            def failing(roots, argv):
+                return RunResult(127, "", "claude: not found", False)
+
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], self.refuse(), failing, fb_model="model-fb")
+            self.assertEqual(report.gaps[0].gap_reason, "crash")
+            self.assertEqual(report.gaps[0].returncode, 127)
+            e = self._journal(roots)
+            self.assertEqual([a["outcome"] for a in e["attempts"]], ["refused", "crash"])
+            self.assertEqual(e["outcome"], "crash")
+
+    def test_fallback_runs_only_once_even_if_refused_again(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], self.refuse(), self.refuse(), fb_model="model-fb")
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(report.gaps[0].gap_reason, "refused")
+
+    def test_marker_mid_long_stderr_is_not_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            long_err = MARKER + "\n" + ("x" * (dp.REFUSAL_TAIL_BYTES + 500))
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")],
+                lambda r, a: RunResult(1, "", long_err, False), fb_model="model-fb")
+            self.assertEqual(report.gaps[0].gap_reason, "crash")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(self._journal(roots)["attempts"][0]["refusal_marker_unconfirmed"])
+
+    def test_rc0_with_marker_is_not_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], self.refuse(rc=0), fb_model="model-fb")
+            self.assertEqual(report.gaps[0].gap_reason, "missing_write")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(self._journal(roots)["attempts"][0]["refusal_marker_unconfirmed"])
+
+    def test_capture_with_wave_body_plus_marker_is_not_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            def primary(roots, argv):
+                Path(argv[3]).write_text("<!-- wave_format: 1 -->\n# body\n", encoding="utf-8")
+                return RunResult(1, "", MARKER, False)
+
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], primary, fb_model="model-fb")
+            self.assertEqual(report.gaps[0].gap_reason, "crash")
+            self.assertEqual(len(calls), 1)
+
+    def test_timeout_beats_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")],
+                lambda r, a: RunResult(None, "", MARKER, True), fb_model="model-fb")
+            self.assertEqual(report.gaps[0].gap_reason, "timeout")
+            self.assertEqual(len(calls), 1)
+
+    def test_fresh_wave_beats_refusal_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            def primary(roots, argv):
+                write_wave(roots, argv[1])
+                return RunResult(1, "", MARKER, False)
+
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], primary, fb_model="model-fb")
+            self.assertTrue(report.all_present)
+            self.assertEqual(len(calls), 1)
+
+    def test_template_without_capture_gets_stdout_written(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, _ = self._run(
+                d, [make_slice("W1_PART1")], self.refuse(), self.ok, fb_model="model-fb",
+                template="w {model} -o {capture}", fallback_template="claude -p {model}")
+            cap = dp.capture_path(roots, "W1_PART1")
+            self.assertEqual(cap.read_text(encoding="utf-8"), "fb-out")
+
+    def test_template_with_capture_is_not_overwritten_by_dispatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            def primary(roots, argv):
+                write_wave(roots, argv[1])
+                Path(argv[3]).write_text("from-worker", encoding="utf-8")
+                return RunResult(0, "stdout-noise", "", False)
+
+            roots, _, _ = self._run(d, [make_slice("W1_PART1")], primary,
+                                    template="w -o {capture}")
+            self.assertEqual(dp.capture_path(roots, "W1_PART1").read_text(), "from-worker")
+
+    def test_cli_fallback_with_real_adapter(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            tm = TierMap.from_dict({"high": "model-a", "fast": "model-b", "effort": "high",
+                                    "fallback_model": "model-fb"})
+            (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+            (d / "mm.json").write_text(json.dumps(tm.as_dict()), encoding="utf-8")
+            roots = make_roots(d)
+            seen = []
+
+            def runner(argv, timeout):
+                seen.append(list(argv))
+                if argv[0] == "codex":
+                    return RunResult(1, "", MARKER, False)
+                write_wave(roots, sid_of(argv))
+                return RunResult(0, "claude-out", "", False)
+
+            import io
+            old = sys.stdout
+            sys.stdout = io.StringIO()
+            try:
+                rc = dp.main(["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
+                              "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+                              "--core-root", str(d / "core"), "--adapter", str(REAL_ADAPTER)],
+                             runner=runner)
+            finally:
+                sys.stdout = old
+            self.assertEqual(rc, 0)
+            fb = seen[1]
+            self.assertEqual(fb[:3], ["env", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "claude"])
+            self.assertEqual(fb[fb.index("--model") + 1], "model-fb")
+            self.assertNotIn("Bash", fb)
+            self.assertNotIn("-c", fb)
+            self.assertEqual(
+                (d / "review" / "captures" / "W1_PART1.capture.txt").read_text(), "claude-out")
+
+    def test_fallback_model_without_adapter_template_exit2(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            tm = TierMap.from_dict({"high": "model-a", "fast": "model-b",
+                                    "fallback_model": "model-fb"})
+            (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+            (d / "mm.json").write_text(json.dumps(tm.as_dict()), encoding="utf-8")
+            (d / "a.json").write_text(json.dumps({"worker_invocation": "w {slice_id}"}),
+                                      encoding="utf-8")
+            calls = []
+            import io
+            old = sys.stderr
+            sys.stderr = io.StringIO()
+            try:
+                rc = dp.main(["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
+                              "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+                              "--core-root", str(d / "core"), "--adapter", str(d / "a.json")],
+                             runner=lambda a, t: calls.append(a))
+            finally:
+                sys.stderr = old
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

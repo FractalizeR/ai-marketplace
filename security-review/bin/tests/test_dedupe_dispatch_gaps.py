@@ -59,6 +59,16 @@ class ReadDispatchGapsUnitTests(unittest.TestCase):
             p.write_text('{"slice_id": "X"}', encoding="utf-8")
             self.assertEqual(dff.read_dispatch_gaps(p), [])
 
+    def test_refused_gap_renders(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "g.json"
+            _write_gaps(p, [{"slice_id": "W1_PART1", "reason": "refused", "returncode": 1}])
+            lines = dff.read_dispatch_gaps(p)
+            self.assertEqual(len(lines), 1)
+            self.assertIn("W1_PART1", lines[0])
+            self.assertIn("refused", lines[0])
+            self.assertIn("INCOMPLETE", lines[0])
+
     def test_valid_list_renders_lines(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / "g.json"
