@@ -214,6 +214,7 @@ FALLBACK_TOOLS = frozenset({"Read", "Grep", "Glob", "Write"})
 # anywhere in the working directories (core_root included) is approved.
 FALLBACK_ALLOWED_TOOLS = frozenset({"Read", "Grep", "Glob", "Edit(/{review_root}/**)"})
 FALLBACK_PERMISSION_MODE = "dontAsk"
+FALLBACK_ADD_DIRS = frozenset({"{project_root}", "{review_root}", "{core_root}"})
 _FALLBACK_FORBIDDEN_FLAGS = ("--settings", "--setting-sources", "--mcp-config", "--plugin-dir",
                              "--plugin-url", "--agents", "--agent", "--permission-prompt-tool")
 _FALLBACK_FORBIDDEN_TOOLS = ("Bash", "Edit", "MultiEdit", "NotebookEdit", "PowerShell",
@@ -281,6 +282,10 @@ def check_codex_fallback_invocation(template: str) -> list[str]:
     if len(allowed) != 1 or set(allowed[0]) != FALLBACK_ALLOWED_TOOLS:
         out.append(f"fallback template must pass exactly one `--allowedTools` "
                    f"{','.join(sorted(FALLBACK_ALLOWED_TOOLS))}")
+    add_dirs = {v for values in _flag_values(tokens, ("--add-dir",)) for v in values}
+    if add_dirs != FALLBACK_ADD_DIRS:
+        out.append(f"fallback template must pass `--add-dir` for exactly "
+                   f"{', '.join(sorted(FALLBACK_ADD_DIRS))}")
     modes = _flag_values(tokens, ("--permission-mode",))
     if modes != [[FALLBACK_PERMISSION_MODE]]:
         out.append(f"fallback template must pass exactly `--permission-mode "

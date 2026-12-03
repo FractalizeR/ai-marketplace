@@ -1025,7 +1025,7 @@ class RefusalFallbackTests(unittest.TestCase):
         return roots, report, calls
 
     @staticmethod
-    def refuse(stderr_tail=MARKER, rc=1, stdout=""):
+    def refuse(stderr_tail="ERROR: " + MARKER, rc=1, stdout=""):
         return lambda roots, argv: RunResult(rc, stdout, "noise\n" + stderr_tail, False)
 
     @staticmethod
@@ -1057,7 +1057,7 @@ class RefusalFallbackTests(unittest.TestCase):
 
             def primary(roots, argv):
                 Path(argv[3]).write_text("", encoding="utf-8")
-                return RunResult(1, "", MARKER, False)
+                return RunResult(1, "", "ERROR: " + MARKER, False)
 
             def fallback(roots, argv):
                 seen["cap_exists"] = Path(argv[3]).exists()
@@ -1116,7 +1116,7 @@ class RefusalFallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             def primary(roots, argv):
                 Path(argv[3]).write_text("<!-- wave_format: 1 -->\n# body\n", encoding="utf-8")
-                return RunResult(1, "", MARKER, False)
+                return RunResult(1, "", "ERROR: " + MARKER, False)
 
             roots, report, calls = self._run(
                 d, [make_slice("W1_PART1")], primary, fb_model="model-fb")
@@ -1135,7 +1135,7 @@ class RefusalFallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             def primary(roots, argv):
                 write_wave(roots, argv[1])
-                return RunResult(1, "", MARKER, False)
+                return RunResult(1, "", "ERROR: " + MARKER, False)
 
             roots, report, calls = self._run(
                 d, [make_slice("W1_PART1")], primary, fb_model="model-fb")
@@ -1174,7 +1174,7 @@ class RefusalFallbackTests(unittest.TestCase):
             def runner(argv, timeout):
                 seen.append(list(argv))
                 if argv[0] == "codex":
-                    return RunResult(1, "", MARKER, False)
+                    return RunResult(1, "", "ERROR: " + MARKER, False)
                 write_wave(roots, sid_of(argv))
                 return RunResult(0, "claude-out", "", False)
 
@@ -1273,7 +1273,7 @@ class RefusalFinalLineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             roots, report, calls = self._run(
                 d, [make_slice("W1_PART1")],
-                lambda r, a: RunResult(1, "progress\n" + MARKER + "\n", "", False))
+                lambda r, a: RunResult(1, "progress\nERROR: " + MARKER + "\n", "", False))
             self.assertEqual(report.gaps[0].gap_reason, "refused")
 
     def test_marker_only_on_stdout_while_stderr_ends_elsewhere_is_not_refusal(self):
@@ -1282,6 +1282,51 @@ class RefusalFinalLineTests(unittest.TestCase):
                 d, [make_slice("W1_PART1")],
                 lambda r, a: RunResult(1, MARKER + "\n", "ERROR: quota exceeded\n", False))
             self.assertEqual(report.gaps[0].gap_reason, "crash")
+
+
+class RefusalReportLineTests(unittest.TestCase):
+    """Final report line: after blank and epilogue lines, starts with `ERROR:`."""
+
+    _run = RefusalFallbackTests._run
+
+    def _gap(self, result):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], lambda r, a: result)
+            return report.gaps[0].gap_reason
+
+    def test_observed_shape_two_error_lines_then_token_epilogue(self):
+        err = ("exec: grep -rn risk src/\n\n"
+               f"ERROR: {MARKER}. If this seems wrong, contact support.\n"
+               f"ERROR: {MARKER}. If this seems wrong, contact support.\n"
+               "tokens used\n123\u202f074\n")
+        self.assertEqual(self._gap(RunResult(1, "", err, False)), "refused")
+
+    def test_error_log_echo_before_final_error_is_refused(self):
+        err = ("exec: cat src/Synthetic/Log.php\n"
+               "error_log('x');\n"
+               f"ERROR: {MARKER}\n")
+        self.assertEqual(self._gap(RunResult(1, "", err, False)), "refused")
+
+    def test_stdout_errors_found_does_not_hide_stderr_final_error(self):
+        self.assertEqual(
+            self._gap(RunResult(1, "Errors found:\n", f"ERROR: {MARKER}\n", False)), "refused")
+
+    def test_early_echoed_marker_error_then_panic_with_kill_is_not_refused(self):
+        err = (f"ERROR: {MARKER}\n"
+               "thread 'main' panicked at src/main.rs:1\n")
+        self.assertEqual(self._gap(RunResult(-9, "", err, False)), "crash")
+
+    def test_final_line_without_error_prefix_is_unconfirmed(self):
+        err = f"stream error: {MARKER}\n"
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], lambda r, a: RunResult(1, "", err, False))
+            self.assertNotEqual(report.gaps[0].gap_reason, "refused")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(json.loads(
+                (roots.review_root / "dispatch_log.json").read_text()
+            )["slices"]["W1_PART1"]["attempts"][0]["refusal_marker_unconfirmed"])
 
 
 class TemplateTokenisationTests(unittest.TestCase):

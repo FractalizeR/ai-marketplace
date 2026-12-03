@@ -182,7 +182,8 @@ class AdapterTemplateGateTests(unittest.TestCase):
         'slice_config={slice_config}" '
         "--model {model} --safe-mode --restricted --strict-mcp-config --no-session-persistence "
         "--tools Read,Grep,Glob,Write --permission-mode dontAsk "
-        "--allowedTools Read,Grep,Glob,Edit(/{review_root}/**) --add-dir {review_root}"
+        "--allowedTools Read,Grep,Glob,Edit(/{review_root}/**) "
+        "--add-dir {project_root} --add-dir {review_root} --add-dir {core_root}"
     )
 
     def test_good_fallback_passes(self):
@@ -193,6 +194,14 @@ class AdapterTemplateGateTests(unittest.TestCase):
         adapter = json.loads((_common.REPO_ROOT / "harness" / "codex" / "adapter.json")
                              .read_text(encoding="utf-8"))
         self.assertEqual(check_codex_fallback_invocation(adapter["fallback_invocation"]), [])
+
+    def test_add_dir_set_is_constrained(self):
+        base = self.GOOD_FALLBACK
+        for bad in (base + " --add-dir /etc",
+                    base.replace(" --add-dir {core_root}", ""),
+                    base.replace("--add-dir {core_root}", "--add-dir /")):
+            self.assertTrue(any("--add-dir" in m for m in check_codex_fallback_invocation(bad)),
+                            bad)
 
     def test_space_separated_tool_lists_are_parsed(self):
         g = (self.GOOD_FALLBACK

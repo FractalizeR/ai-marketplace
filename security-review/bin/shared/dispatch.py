@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -348,28 +349,32 @@ def merge_dispatch_log(path: Path, plan_ids: set, entries: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
+_EPILOGUE_NUMBER_RE = re.compile(r"^[0-9,\s]+$")
+
+
+def _is_epilogue(line: str) -> bool:
+    return (line == "tokens used" or line.startswith("Warning: no last agent message")
+            or bool(_EPILOGUE_NUMBER_RE.match(line)))
+
+
 def _final_report_line(result: RunResult) -> str:
-    """codex's final error report: the last `ERROR`-prefixed line (stderr first, then
-    stdout); without one, the last non-empty line. codex prints epilogue lines after
-    the error (`Warning: no last agent message; ...`, token usage), and anything
-    earlier may be echoed tool output."""
-    streams = [[ln.strip() for ln in (t or "").splitlines() if ln.strip()]
-               for t in (result.stderr, result.stdout)]
-    for lines in streams:
-        errors = [ln for ln in lines if ln.upper().startswith("ERROR")]
-        if errors:
-            return errors[-1]
-    for lines in streams:
-        if lines:
-            return lines[-1]
+    """codex's final report line: the last line of stderr (of stdout only when stderr
+    is empty) after dropping blank lines and the epilogue codex prints once the error
+    is out (`tokens used`, the token count, `Warning: no last agent message; ...`).
+    Nothing further up is looked at: it may be echoed tool output."""
+    text = result.stderr if (result.stderr or "").strip() else result.stdout
+    for raw in reversed((text or "").splitlines()):
+        line = raw.strip()
+        if line and not _is_epilogue(line):
+            return line
     return ""
 
 
 def classify_refusal(result: RunResult, capture: Path | None) -> str | None:
     """Provider-refusal detection for an attempt that left no fresh wave file.
 
-    "refused": non-zero exit, a refusal marker in the final error report
-    (`_final_report_line`), and a capture that is
+    "refused": non-zero exit, a refusal marker in the final report line
+    (`_final_report_line`, which must start with `ERROR:`), and a capture that is
     empty or carries no wave body (a wave body means the slice is recoverable by the
     safety net). "unconfirmed": a marker somewhere, but not all of those conditions
     (e.g. project text quoted by a tool before an unrelated final error, or exit 0).
@@ -379,7 +384,7 @@ def classify_refusal(result: RunResult, capture: Path | None) -> str | None:
     if not anywhere:
         return None
     final = _final_report_line(result)
-    in_tail = any(m in final for m in PROVIDER_REFUSAL_MARKERS)
+    in_tail = final.startswith("ERROR:") and any(m in final for m in PROVIDER_REFUSAL_MARKERS)
     failed = result.returncode is not None and result.returncode != 0
     body = False
     if capture is not None:

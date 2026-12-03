@@ -174,8 +174,11 @@ if [ -n "$MODELS" ] || [ "$EFFORT_SET" = 1 ] || [ "$FALLBACK_SET" = 1 ]; then
   # --models still succeeds): never merge them.
   errfile="$(mktemp)"
   if ! checked="$(python3 "$RESOLVER" --check --review-root "$REVIEW_ROOT" "${SAVE_ARGS[@]}" 2>"$errfile")"; then
-    msg="$(cat "$errfile")"; rm -f "$errfile"
-    die "invalid options: ${msg#Error: }"
+    # The resolver's last line is its Error:; anything before it is a warning.
+    final="$(grep -v '^[[:space:]]*$' "$errfile" | tail -n 1)"
+    grep -v '^[[:space:]]*$' "$errfile" | sed '$d' >&2
+    rm -f "$errfile"
+    die "invalid options: ${final#Error: }"
   fi
   [ -s "$errfile" ] && cat "$errfile" >&2
   rm -f "$errfile"
@@ -184,8 +187,12 @@ if [ -n "$MODELS" ] || [ "$EFFORT_SET" = 1 ] || [ "$FALLBACK_SET" = 1 ]; then
   EFF="$(printf '%s' "$checked" | json_get effort)"
   FB="$(printf '%s' "$checked" | json_get fallback_model)"
 else
-  described="$(python3 "$RESOLVER" --describe --review-root "$REVIEW_ROOT" 2>/dev/null)" \
-    || die "could not read the saved model map in $REVIEW_ROOT"
+  errfile="$(mktemp)"
+  if ! described="$(python3 "$RESOLVER" --describe --review-root "$REVIEW_ROOT" 2>"$errfile")"; then
+    cat "$errfile" >&2; rm -f "$errfile"
+    die "could not read the saved model map in $REVIEW_ROOT"
+  fi
+  rm -f "$errfile"
   case "$(printf '%s' "$described" | json_get status)" in
     usable)
       HIGH="$(printf '%s' "$described" | json_get high)"
