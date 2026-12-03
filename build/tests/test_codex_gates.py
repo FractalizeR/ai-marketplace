@@ -9,7 +9,9 @@ from unittest import mock
 
 import build as build_cli
 from derive import ArtifactKind
-from gates import check_codex_output, check_codex_dispatch_template
+from gates import (check_codex_output, check_codex_dispatch_template,
+                   check_codex_fanout_section, check_codex_fallback_invocation,
+                   check_codex_worker_placeholders)
 from build import render_codex_artifact
 
 
@@ -125,6 +127,66 @@ class DispatchTemplateGateTests(unittest.TestCase):
         self.assertTrue(check_codex_dispatch_template(bad))
 
 
+GOOD_FANOUT = (
+    "### 8. Parallel worker launch\n\nNever pass `--worker-cmd-template` or `--timeout`; "
+    "do not hand-run `codex exec`.\n\n```bash\n"
+    "python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \\\n  --plan p.json \\\n"
+    "  --pass 1 \\\n  --allow-gaps\n```\n"
+)
+
+
+class FanoutSectionGateTests(unittest.TestCase):
+    def test_clean_section_passes_with_flags_named_in_prose(self):
+        self.assertEqual(check_codex_fanout_section(GOOD_FANOUT), [])
+
+    def test_each_forbidden_token_in_bash_fence_fires(self):
+        for token in ("--worker-cmd-template 'x'", "--timeout 60", "codex exec -m m p"):
+            with self.subTest(token=token):
+                bad = GOOD_FANOUT.replace("--allow-gaps", f"--allow-gaps \\\n  {token}")
+                problems = check_codex_fanout_section(bad)
+                self.assertTrue(any(token.split()[0] in p for p in problems), problems)
+
+    def test_no_dispatch_call_is_a_violation(self):
+        self.assertTrue(check_codex_fanout_section("### 8\n\nprose only\n"))
+
+    def test_dispatch_without_pass_is_a_violation(self):
+        self.assertTrue(check_codex_fanout_section(GOOD_FANOUT.replace("  --pass 1 \\\n", "")))
+
+    def test_dispatch_mentioned_only_in_prose_is_not_a_call(self):
+        prose = "### 8\n\nRun dispatch.py --pass 1.\n\n```bash\necho hi\n```\n"
+        self.assertTrue(check_codex_fanout_section(prose))
+
+
+class AdapterTemplateGateTests(unittest.TestCase):
+    GOOD_FALLBACK = (
+        'claude -p "read and follow {core_root}/agents/security.md then audit: '
+        'review_root={review_root} project_root={project_root} slice_id={slice_id}" '
+        "--model {model} --safe-mode --restricted --allowedTools Read Grep Glob Write"
+    )
+
+    def test_good_fallback_passes(self):
+        self.assertEqual(check_codex_fallback_invocation(self.GOOD_FALLBACK), [])
+
+    def test_fallback_violations(self):
+        g = self.GOOD_FALLBACK
+        for label, bad in (
+            ("no read-follow", g.replace("{core_root}/agents/security.md", "x")),
+            ("no model", g.replace("{model}", "m")),
+            ("no safe-mode", g.replace("--safe-mode ", "")),
+            ("no restricted", g.replace("--restricted ", "")),
+            ("effort args", g + " {effort_args}"),
+            ("bash tool", g + " Bash"),
+            ("unknown placeholder", g + " {nope}"),
+        ):
+            with self.subTest(label):
+                self.assertTrue(check_codex_fallback_invocation(bad))
+
+    def test_worker_placeholders_subset(self):
+        self.assertEqual(check_codex_worker_placeholders("a {model} {effort_args} {mode}"), [])
+        self.assertTrue(check_codex_worker_placeholders("a {nope}"))
+        self.assertTrue(check_codex_worker_placeholders("a {unclosed"))
+
+
 class FullBuildIntegrationTests(unittest.TestCase):
     def test_all_artifacts_pass_gates(self):
         for path, kind in ARTIFACTS.items():
@@ -153,6 +215,7 @@ class FullBuildIntegrationTests(unittest.TestCase):
             _out, problems = render_codex_artifact(proj)
         self.assertTrue(any("[4-recon-phase]" in p for p in problems), problems)
         self.assertTrue(any("[8-parallel-worker-launch]" in p for p in problems), problems)
+        self.assertTrue(any("`dispatch.py`" in p for p in problems), problems)
 
 
 if __name__ == "__main__":

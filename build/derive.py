@@ -38,7 +38,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from gates import DISPATCH_ANCHORS, check_codex_dispatch_template
+from gates import (DISPATCH_ANCHORS, FANOUT_ANCHOR, check_codex_dispatch_template,
+                   check_codex_fanout_section)
 from sections import (
     FRONTMATTER_RE,
     Section,
@@ -241,6 +242,9 @@ def derive_artifact(source: str, *, kind: ArtifactKind, name: str,
         if sec.section_anchor in DISPATCH_ANCHORS:
             problems += [f"[{sec.section_anchor}]: {p}"
                          for p in check_codex_dispatch_template(rendered)]
+        if sec.section_anchor == FANOUT_ANCHOR:
+            problems += [f"[{sec.section_anchor}]: {p}"
+                         for p in check_codex_fanout_section(rendered)]
         out.append(rendered)
     return "".join(out), problems
 

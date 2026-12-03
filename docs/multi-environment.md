@@ -70,6 +70,16 @@ a map written by a pre-5.0 build (it carries a `provenance` key) is ignored. Wit
 stops with that hint — there is no automatic model discovery or guessing, and the
 ids are not validated (a wrong id shows up as crashed waves).
 
+The same map can carry two optional fields: `--effort <level>` (`config` clears) is
+passed to recon and every worker as `-c model_reasoning_effort=<level>` instead of
+inheriting `config.toml`, and `--fallback <model-id>` (`none` clears) enables the
+provider-refusal fallback. The fan-out worker command is not authored in the skill:
+`dispatch.py` reads `worker_invocation` (and the optional `fallback_invocation`) from
+the bundle's `adapter.json` at run time. A slice the provider refuses is recorded as gap
+reason `refused`; with a fallback set it is re-run once through the Claude CLI, which
+sends that slice's code to a second provider and runs without the Codex OS sandbox
+(read/write tools only, no code execution). `dispatch_log.json` records each attempt.
+
 ### Offline / permission posture
 
 The auditor is **static and offline** — it never needs the network. Codex has no
@@ -117,8 +127,9 @@ frsr project --models high=<id>,fast=<id>          # prints the prepared command
 frsr project --models high=<id>,fast=<id> -- --quick --no-console   # orchestrator flags go after --
 ```
 
-It exports `FR_SECURITY_CORE_ROOT`, saves the model tiers (only with `--go`), and invokes Codex. Once a `--go` run has saved the tiers for a review root, later runs may drop `--models`. Options:
-`--review-root`, `--project-root`, `--models high=…,fast=…`, `--console-cmd <tpl>`,
+It exports `FR_SECURITY_CORE_ROOT`, saves the model tiers, effort and fallback (only with `--go`), and invokes Codex. Once a `--go` run has saved the tiers for a review root, later runs may drop `--models`. Options:
+`--review-root`, `--project-root`, `--models high=…,fast=…`, `--effort <level>`,
+`--fallback <model-id>`, `--console-cmd <tpl>`,
 `--go`, `--dry-run`, `-h/--help` (writes nothing), and `-- <extra>` passthrough to
 the orchestrator. An unknown option before `--` is an error, not a passthrough.
 
@@ -195,7 +206,8 @@ and is **not shipped inside the plugin**.
   hash.
 - **Bundling.** `build/build.py --harness=codex --mode=write --out=dist/codex` copies
   the engine into `core/`, renders the derived skills/agents, drops the authored
-  static configs (`adapter.json`, `.codex-plugin/plugin.json` + marketplace), and
+  static configs (`adapter.json` — read by `dispatch.py` at run time —
+  `.codex-plugin/plugin.json` + marketplace), and
   swaps the bundle in atomically.
 
 See [`build/ADR-0001-artifacts-are-prompts.md`](../build/ADR-0001-artifacts-are-prompts.md)
@@ -230,6 +242,9 @@ distinct when editing the build.
   are passed as flag-free `key=value` (e.g. `console_mode=off`) precisely to avoid
   this; the agent maps them to `recon_inventory.py` flags. Keep dispatched inputs
   flag-free.
+- **A slice is a `refused` gap.** The provider declined the slice. Set a fallback
+  (`frsr … --fallback <model-id>`, needs the `claude` CLI; the slice's code then goes to
+  a second provider) or accept the gap; do not edit the worker command or prompt.
 - **"model tiers are not set".** Pass `frsr … --models high=<id>,fast=<id> --go`
   (or run `model_resolver.py --models … --review-root <dir>`) once; it persists to
   `.model_map.json`. To switch models later, pass `--models` again.

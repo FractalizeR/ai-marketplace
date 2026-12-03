@@ -150,12 +150,22 @@ class TemplateTests(unittest.TestCase):
         _out, problems = self._derive({"a": _tpl("## A\nt\n", "0" * 64)})
         self.assertTrue(any("is stale" in p and "refresh-hashes" in p for p in problems))
 
-    def test_bad_dispatch_template_is_a_problem(self):
+    def test_bad_recon_dispatch_template_is_a_problem(self):
+        src = "## 4. Recon phase\nx\n"
+        tpl = _fresh(src, "4-recon-phase", "## 4. Recon phase\nprose\n")
+        _out, problems = derive_artifact(src, kind=ArtifactKind.AGENT, name="art",
+                                         templates={"4-recon-phase": tpl})
+        self.assertTrue(any("codex exec" in p for p in problems))
+
+    def test_fanout_template_with_worker_override_is_a_problem(self):
         src = "## 8. Parallel worker launch\nx\n"
-        tpl = _fresh(src, "8-parallel-worker-launch", "## 8. Parallel worker launch\nprose\n")
+        body = ("## 8. Parallel worker launch\n\n```bash\npython3 dispatch.py --pass 1 "
+                "--worker-cmd-template 'codex exec -m m p'\n```\n")
+        tpl = _fresh(src, "8-parallel-worker-launch", body)
         _out, problems = derive_artifact(src, kind=ArtifactKind.AGENT, name="art",
                                          templates={"8-parallel-worker-launch": tpl})
-        self.assertTrue(any("codex exec" in p for p in problems))
+        self.assertTrue(any("[8-parallel-worker-launch]" in p and "--worker-cmd-template" in p
+                            for p in problems), problems)
 
     def test_header_is_parsed_off_and_never_emitted(self):
         with tempfile.TemporaryDirectory() as d:

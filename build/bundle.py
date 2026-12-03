@@ -19,7 +19,8 @@ import shutil
 from pathlib import Path
 
 import codex_manifest
-from gates import check_codex_dispatch_template
+from gates import (check_codex_dispatch_template, check_codex_fallback_invocation,
+                   check_codex_worker_placeholders)
 
 # Filtered out of the runtime engine at any depth.
 _EXCLUDE_DIRS = frozenset({"tests", "__pycache__"})
@@ -215,4 +216,13 @@ def _validate_codex_adapter(path: Path) -> list[str]:
         problems.append(f"{path.name} fanout must be 'external_process'")
     problems += [f"{path.name} worker_invocation: {v}"
                  for v in check_codex_dispatch_template(str(data.get("worker_invocation", "")))]
+    problems += [f"{path.name} {v}"
+                 for v in check_codex_worker_placeholders(str(data.get("worker_invocation", "")))]
+    fallback = data.get("fallback_invocation")
+    if fallback is not None:
+        if not isinstance(fallback, str) or not fallback.strip():
+            problems.append(f"{path.name} fallback_invocation must be a non-empty string")
+        else:
+            problems += [f"{path.name} fallback_invocation: {v}"
+                         for v in check_codex_fallback_invocation(fallback)]
     return problems
