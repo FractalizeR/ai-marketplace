@@ -1036,6 +1036,68 @@ class BuildIndexCliTests(unittest.TestCase):
         self.assertIn("grouping.json not found", err)
 
 
+class RelatedIssuesTests(unittest.TestCase):
+    """The verifier's optional `<unit_id>.related.md` side channel: copied
+    verbatim into INDEX.md, never a verdict, never an exit-code factor."""
+
+    SECTION = "## Related issues found during verification"
+    setUp = BuildIndexCliTests.setUp
+    prepare = BuildIndexCliTests.prepare
+
+    def related_path(self, unit_id: str) -> Path:
+        return self.work / "verify" / f"{unit_id}{bi.RELATED_SUFFIX}"
+
+    def build(self) -> tuple[str, str]:
+        rc, _, err = _run_bi([str(self.tickets_root)])
+        self.assertEqual(rc, 0, msg=err)
+        return (self.tickets_root / "INDEX.md").read_text(encoding="utf-8"), err
+
+    def test_section_rendered_verbatim_with_header_count(self):
+        self.prepare()
+        body = (
+            "- src/Synthetic/Widget.php:10 — Widget::render — unescaped output — different class than this unit\n"
+            "- src/Synthetic/Other.php:5 — Other::load — unsafe deserialization — different root cause\n"
+        )
+        self.related_path("u2crypto").write_text(body, encoding="utf-8")
+        index, err = self.build()
+        self.assertIn(self.SECTION, index)
+        self.assertIn(body.strip(), index)
+        self.assertIn("- related issues found during verification: 2 in 1 unit(s)", index)
+        self.assertNotIn("skipped", err)
+
+    def test_no_related_files_means_no_section_and_no_count(self):
+        self.prepare()
+        index, _ = self.build()
+        self.assertNotIn(self.SECTION, index)
+        self.assertNotIn("related issues found", index)
+
+    def test_orphan_is_warned_and_skipped(self):
+        self.prepare()
+        self.related_path("ghostunit").write_text("- a.php:1 — f — bad — other class\n", encoding="utf-8")
+        index, err = self.build()
+        self.assertIn("ghostunit.related.md", err)
+        self.assertNotIn(self.SECTION, index)
+        self.assertNotIn("a.php:1", index)
+
+    def test_removed_file_disappears_on_rebuild(self):
+        self.prepare()
+        self.related_path("u2crypto").write_text("- b.php:2 — g — bad — other class\n", encoding="utf-8")
+        index, _ = self.build()
+        self.assertIn("b.php:2", index)
+        self.related_path("u2crypto").unlink()
+        index, _ = self.build()
+        self.assertNotIn("b.php:2", index)
+        self.assertNotIn(self.SECTION, index)
+
+    def test_related_file_does_not_change_verdicts_or_sidecar_glob(self):
+        self.prepare()
+        self.build()
+        before = (self.work / "verdicts.json").read_text(encoding="utf-8")
+        self.related_path("u2crypto").write_text("- c.php:3 — h — bad — other class\n", encoding="utf-8")
+        self.build()
+        self.assertEqual((self.work / "verdicts.json").read_text(encoding="utf-8"), before)
+
+
 class FullCliChainTests(unittest.TestCase):
     """`--check-only` -> step 0.3 -> Phase 1 -> grouping -> Phase 3 -> v2
     sidecars -> build_index -> the engine's real `--verdicts-in`. Depends on
