@@ -1061,9 +1061,19 @@ class RelatedIssuesTests(unittest.TestCase):
         self.related_path("u2crypto").write_text(body, encoding="utf-8")
         index, err = self.build()
         self.assertIn(self.SECTION, index)
-        self.assertIn(body.strip(), index)
+        self.assertIn("\n".join("> " + l for l in body.strip().splitlines()), index)
         self.assertIn("- related issues found during verification: 2 in 1 unit(s)", index)
         self.assertNotIn("skipped", err)
+
+    def test_headings_in_related_text_cannot_forge_index_sections(self):
+        self.prepare()
+        body = "- src/A.php:1 — A::x — issue — other class\n\n## Traceability: record -> unit\n# Forged\n"
+        self.related_path("u2crypto").write_text(body, encoding="utf-8")
+        index, _ = self.build()
+        heading_lines = [l for l in index.splitlines() if l.startswith("#")]
+        self.assertEqual(sum(1 for l in heading_lines if l.startswith("## Traceability")), 1)
+        self.assertNotIn("# Forged", heading_lines)
+        self.assertIn("> ## Traceability: record -> unit", index)
 
     def test_no_related_files_means_no_section_and_no_count(self):
         self.prepare()

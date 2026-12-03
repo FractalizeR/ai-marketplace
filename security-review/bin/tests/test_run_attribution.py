@@ -116,6 +116,54 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(s.slices["W1_PART1"]["outcome"], "ok")
 
 
+class FinalAttemptTests(unittest.TestCase):
+    def test_tier_summary_groups_by_actual_model(self):
+        log = journal(W1_PART1=entry(requested="model-a"),
+                      W1_PART2=entry(requested="model-b", attempts=[attempt(model="model-b")]))
+        lines = "\n".join(ra.render_lines(ra.summarize(log)))
+        self.assertIn("1 on requested model model-a", lines)
+        self.assertIn("1 on requested model model-b", lines)
+
+    def test_fallback_under_override_is_fallback_not_unknown(self):
+        log = journal(W6_PART1=entry(
+            known=False, custom=True,
+            attempts=[attempt(outcome="refused", returncode=1),
+                      attempt("fallback", "model-c", None, "ok")]))
+        s = ra.summarize(log)
+        self.assertEqual(s.category("W6_PART1"), "fallback")
+        self.assertTrue(s.slices["W6_PART1"]["custom_template"])
+        lines = "\n".join(ra.render_lines(s))
+        self.assertIn("saved by fallback model model-c (W6_PART1)", lines)
+        self.assertNotIn("model unknown", lines)
+
+    def test_recovered_slice_shows_last_attempt_model(self):
+        log = journal(W1_PART1=entry(attempts=[attempt(outcome="refused", returncode=1),
+                                               attempt("fallback", "model-c", None, "crash", 1)]),
+                      W1_PART2=entry(known=False, attempts=[attempt(outcome="crash", returncode=1)]))
+        s = ra.summarize(log, {"W1_PART1", "W1_PART2"})
+        lines = "\n".join(ra.render_lines(s))
+        self.assertIn("W1_PART1=model-c", lines)
+        self.assertIn("W1_PART2=unknown", lines)
+
+
+class NestedValidationTests(unittest.TestCase):
+    def test_malformed_attempt_fields_warn_and_skip(self):
+        bad = [
+            {"model": ["x"]}, {"effort": 5}, {"returncode": "1"}, {"returncode": True},
+            {"outcome": None}, {"kind": "other"},
+        ]
+        for patch in bad:
+            with self.subTest(patch=patch):
+                a = {**attempt(), **patch}
+                with tempfile.TemporaryDirectory() as td:
+                    (Path(td) / ra.DISPATCH_LOG_NAME).write_text(
+                        json.dumps(journal(W1=entry(attempts=[a]))), encoding="utf-8")
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        self.assertIsNone(ra.load_dispatch_log(Path(td)))
+                    self.assertIn("WARNING", err.getvalue())
+
+
 class RunContextTests(unittest.TestCase):
     def test_coerce_wraps_bare_run_info_and_keeps_none(self):
         info = codex_info()

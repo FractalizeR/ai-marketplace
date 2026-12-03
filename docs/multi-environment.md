@@ -135,7 +135,7 @@ the orchestrator. An unknown option before `--` is an error, not a passthrough.
 
 **Why Codex only prints by default:** the headless full-autonomy path runs the
 orchestrator *unsandboxed* (`--dangerously-bypass-approvals-and-sandbox`) so it
-can spawn worker processes — the workers it launches stay sandboxed and offline.
+can spawn worker processes — the workers it launches stay sandboxed and offline, except the fallback workers (when `--fallback` is set), which run through the Claude CLI without the Codex sandbox and send that slice's code to a second provider.
 `frsr` will not invoke that flag implicitly; pass `--go` to execute.
 
 ### Manual path

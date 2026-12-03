@@ -320,6 +320,33 @@ class EffortFallbackTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ResolverError):
                 mr.resolve(review_root=Path(d), effort="high")
 
+    def test_update_only_message_names_the_saved_map_state(self):
+        cases = {
+            "pre-5.0": (dict(provenance="cli"), "pre-5.0"),
+            "invalid": (dict(high=""), "incomplete"),
+        }
+        for name, (fields, needle) in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as d:
+                self._write(d, **fields)
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(ResolverError) as cm:
+                    mr.resolve(review_root=Path(d), effort="high")
+                self.assertIn(needle, str(cm.exception))
+                self.assertNotIn("there is none", str(cm.exception))
+
+    def test_unsafe_model_ids_are_rejected_everywhere(self):
+        bad = ["a'b", 'a"b', "a\\b", "-m", "a`b"]
+        for v in bad:
+            with self.subTest(v=v):
+                with self.assertRaises(ResolverError):
+                    mr.parse_cli_models(f"high={v},fast=ok")
+                with self.assertRaises(ResolverError):
+                    mr.parse_cli_fallback(v)
+                with tempfile.TemporaryDirectory() as d:
+                    self._write(d, high=v)
+                    self.assertEqual(mr.inspect_persisted(Path(d))[0], "invalid")
+                    self._write(d, fallback_model=v)
+                    self.assertEqual(mr.inspect_persisted(Path(d))[0], "invalid")
+
     def test_models_replaces_a_pre_5_0_map_without_inheriting_fields(self):
         with tempfile.TemporaryDirectory() as d:
             self._write(d, provenance="cli", effort="high")

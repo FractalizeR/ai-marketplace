@@ -36,35 +36,66 @@ class RunSlicesSummary:
     def tiers(self) -> list[str]:
         return sorted({s["tier"] for s in self.slices.values()})
 
+    def final_attempt(self, slice_id: str) -> dict | None:
+        """The attempt that decided the slice: the last `ok` one, else the last."""
+        attempts = self.slices[slice_id]["attempts"]
+        for a in reversed(attempts):
+            if a.get("outcome") == "ok":
+                return a
+        return attempts[-1] if attempts else None
+
+    def attempt_model(self, slice_id: str, attempt: dict | None) -> str | None:
+        """The model an attempt ran on. A primary attempt without `{model}` in
+        the template ran on whatever the template says, so it is unknown; a
+        fallback attempt always names its model."""
+        if not attempt:
+            return None
+        if attempt.get("kind") != "fallback" and not self.slices[slice_id]["model_known"]:
+            return None
+        return attempt.get("model") or None
+
+    def final_model(self, slice_id: str) -> str | None:
+        return self.attempt_model(slice_id, self.final_attempt(slice_id))
+
     def category(self, slice_id: str) -> str:
         s = self.slices[slice_id]
         if s["outcome"] == RECOVERED:
             return "recovered"
         if s["outcome"] != "ok":
             return "failed"
+        final = self.final_attempt(slice_id)
+        if final and final.get("kind") == "fallback":
+            return "fallback"
         if not s["model_known"]:
             return "unknown_model"
-        return "fallback" if s["fallback_used"] else "requested"
+        return "requested"
 
     def tier_breakdown(self, tier: str) -> dict:
-        """{category: [slice ids]} for one tier, plus `requested_model`."""
+        """{category: [slice ids]} for one tier, plus `requested_model` and
+        `requested_models` ({actual model: [slice ids]} of the `requested` ones)."""
         out: dict = {c: [] for c in _CATEGORIES}
         requested = None
+        by_model: dict = {}
         for sid in sorted(self.slices):
             s = self.slices[sid]
             if s["tier"] != tier:
                 continue
             requested = requested or s["requested_model"]
-            out[self.category(sid)].append(sid)
+            cat = self.category(sid)
+            out[cat].append(sid)
+            if cat == "requested":
+                model = self.final_model(sid) or s["requested_model"] or "unknown"
+                by_model.setdefault(model, []).append(sid)
         out["requested_model"] = requested
+        out["requested_models"] = by_model
         return out
 
     def fallback_models(self, ids: list[str]) -> list[str]:
         models: list[str] = []
         for sid in ids:
-            for a in self.slices[sid]["attempts"]:
-                if a.get("kind") == "fallback" and a.get("model") and a["model"] not in models:
-                    models.append(a["model"])
+            m = self.final_model(sid)
+            if m and m not in models:
+                models.append(m)
         return models
 
     def efforts_passed(self) -> list[str]:
@@ -91,12 +122,31 @@ class RunContext:
         return RunContext(info=value)
 
 
+def _opt_str(v) -> bool:
+    return v is None or isinstance(v, str)
+
+
+def _valid_attempt(a) -> bool:
+    if not isinstance(a, dict):
+        return False
+    rc = a.get("returncode")
+    return (
+        a.get("kind") in ("primary", "fallback")
+        and isinstance(a.get("outcome"), str)
+        and _opt_str(a.get("model"))
+        and _opt_str(a.get("effort"))
+        and (rc is None or (isinstance(rc, int) and not isinstance(rc, bool)))
+    )
+
+
 def _valid_entry(entry) -> bool:
     if not isinstance(entry, dict):
         return False
     if not isinstance(entry.get("tier"), str) or not isinstance(entry.get("attempts"), list):
         return False
-    return all(isinstance(a, dict) for a in entry["attempts"])
+    if not (_opt_str(entry.get("requested_model")) and _opt_str(entry.get("outcome"))):
+        return False
+    return all(_valid_attempt(a) for a in entry["attempts"])
 
 
 def load_dispatch_log(review_root: Path) -> dict | None:
@@ -152,8 +202,9 @@ def render_lines(summary: RunSlicesSummary) -> list[str]:
     for tier in summary.tiers():
         b = summary.tier_breakdown(tier)
         parts = []
-        if b["requested"]:
-            parts.append(f"{len(b['requested'])} on requested model {b['requested_model']}")
+        for model, ids in b["requested_models"].items():
+            same = all(summary.slices[i]["requested_model"] == model for i in ids)
+            parts.append(f"{len(ids)} on {'requested ' if same else ''}model {model}")
         if b["fallback"]:
             models = ", ".join(summary.fallback_models(b["fallback"])) or "unknown"
             parts.append(f"{len(b['fallback'])} saved by fallback model {models} "
@@ -162,8 +213,9 @@ def render_lines(summary: RunSlicesSummary) -> list[str]:
             parts.append(f"{len(b['unknown_model'])} via a custom command template, model unknown "
                          f"({', '.join(b['unknown_model'])})")
         if b["recovered"]:
+            last = ", ".join(f"{i}={summary.final_model(i) or 'unknown'}" for i in b["recovered"])
             parts.append(f"{len(b['recovered'])} recovered after the dispatcher "
-                         f"({', '.join(b['recovered'])})")
+                         f"({', '.join(b['recovered'])}), last attempt models: {last}")
         if b["failed"]:
             parts.append(f"{len(b['failed'])} failed ({', '.join(b['failed'])})")
         lines.append(f"- Executed, {tier} tier: " + "; ".join(parts))
