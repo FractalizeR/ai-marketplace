@@ -74,8 +74,6 @@ DEFAULT_ADAPTER_PATH = Path(__file__).resolve().parents[3] / "adapter.json"
 
 # Public provider text for a safety-filter refusal.
 PROVIDER_REFUSAL_MARKERS = ("flagged for possible cybersecurity risk",)
-# The final error is printed at the end of the stream; earlier text is tool echo.
-REFUSAL_TAIL_BYTES = 4096
 _WAVE_BODY_MARKER = "<!-- wave_format:"
 
 DISPATCH_LOG_NAME = "dispatch_log.json"
@@ -147,10 +145,14 @@ def _role_artifact_path(roots: Roots, role: str) -> Path:
 def _kill_group(proc) -> None:
     try:
         os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError:
         pass
     except OSError:
-        proc.kill()
+        # The group could not be signalled (e.g. EPERM): at least stop the child.
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def default_runner(argv, timeout):  # pragma: no cover - thin stdlib wrapper
@@ -346,24 +348,38 @@ def merge_dispatch_log(path: Path, plan_ids: set, entries: dict) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _tail(text: str) -> str:
-    data = (text or "").encode("utf-8", "replace")
-    return data[-REFUSAL_TAIL_BYTES:].decode("utf-8", "ignore")
+def _final_report_line(result: RunResult) -> str:
+    """codex's final error report: the last `ERROR`-prefixed line (stderr first, then
+    stdout); without one, the last non-empty line. codex prints epilogue lines after
+    the error (`Warning: no last agent message; ...`, token usage), and anything
+    earlier may be echoed tool output."""
+    streams = [[ln.strip() for ln in (t or "").splitlines() if ln.strip()]
+               for t in (result.stderr, result.stdout)]
+    for lines in streams:
+        errors = [ln for ln in lines if ln.upper().startswith("ERROR")]
+        if errors:
+            return errors[-1]
+    for lines in streams:
+        if lines:
+            return lines[-1]
+    return ""
 
 
 def classify_refusal(result: RunResult, capture: Path | None) -> str | None:
     """Provider-refusal detection for an attempt that left no fresh wave file.
 
-    "refused": non-zero exit, a refusal marker in the tail of stderr/stdout, and a
-    capture that is empty or carries no wave body (a wave body means the slice is
-    recoverable by the safety net). "unconfirmed": a marker somewhere, but not all
-    of those conditions (e.g. quoted project text mid-stream, or exit 0).
+    "refused": non-zero exit, a refusal marker in the final error report
+    (`_final_report_line`), and a capture that is
+    empty or carries no wave body (a wave body means the slice is recoverable by the
+    safety net). "unconfirmed": a marker somewhere, but not all of those conditions
+    (e.g. project text quoted by a tool before an unrelated final error, or exit 0).
     None: no marker."""
     streams = (result.stderr or "", result.stdout or "")
     anywhere = any(m in t for t in streams for m in PROVIDER_REFUSAL_MARKERS)
     if not anywhere:
         return None
-    in_tail = any(m in _tail(t) for t in streams for m in PROVIDER_REFUSAL_MARKERS)
+    final = _final_report_line(result)
+    in_tail = any(m in final for m in PROVIDER_REFUSAL_MARKERS)
     failed = result.returncode is not None and result.returncode != 0
     body = False
     if capture is not None:
@@ -584,13 +600,14 @@ def dispatch_role(
     if role not in ROLE_ARTIFACT:
         raise DispatchConfigError(role, role, list(ROLE_ARTIFACT.keys()))
     artifact_path = _role_artifact_path(roots, role)
+    # Built before the stale artifact is removed, so a bad template deletes nothing.
+    argv = list(command_builder(role, roots))
 
     # Freshness for roles: remove a stale artifact before the run.
     if artifact_path.exists():
         artifact_path.unlink()
 
-    argv = command_builder(role, roots)
-    result = runner(list(argv), timeout)
+    result = runner(argv, timeout)
     output_present = artifact_path.exists()
 
     return RoleResult(
@@ -606,21 +623,46 @@ def dispatch_role(
 # ---------------------------------------------------------------------------
 
 
-def _format_template(template: str, fields: dict) -> list:
-    """Format a template string then shlex.split into argv. Missing placeholders
-    in the template are simply not substituted (str.format would KeyError, so we
-    pre-fill every known field with '' when absent)."""
-    safe = {k: ("" if v is None else str(v)) for k, v in fields.items()}
+def _template_tokens(template: str, label: str) -> list:
+    """shlex tokens of a command template; AdapterConfigError on bad quoting or no command."""
     try:
-        rendered = template.format(**safe)
-    except KeyError as exc:
-        raise DispatchConfigError("template", str(exc), list(fields.keys()))
-    return shlex.split(rendered)
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        raise AdapterConfigError(f"{label}: cannot split into arguments: {exc}") from exc
+    if not tokens or not tokens[0].strip():
+        raise AdapterConfigError(f"{label}: empty command")
+    return tokens
+
+
+def _format_template(template: str, fields: dict) -> list:
+    """Split the template into argv first, then format each token, so a value never
+    re-tokenises (a path with a space or a quote stays one argument). A list-valued
+    field standing alone as a token expands to zero or more arguments."""
+    argv: list = []
+    for token in _template_tokens(template, "command template"):
+        try:
+            names = template_field_names(token)
+        except ValueError as exc:
+            raise AdapterConfigError(f"command template token {token!r}: {exc}") from exc
+        if len(names) == 1 and token == "{%s}" % next(iter(names)):
+            value = fields.get(next(iter(names)))
+            if isinstance(value, (list, tuple)):
+                argv.extend(str(v) for v in value)
+                continue
+        safe = {k: (" ".join(map(str, v)) if isinstance(v, (list, tuple))
+                    else "" if v is None else str(v)) for k, v in fields.items()}
+        try:
+            argv.append(token.format(**safe))
+        except (KeyError, IndexError, ValueError) as exc:
+            raise AdapterConfigError(f"command template token {token!r}: {exc!r}") from exc
+    if not argv or not argv[0].strip():
+        raise AdapterConfigError("command template yields an empty command")
+    return argv
 
 
 def make_wave_command_builder(template: str, effort: str | None = None) -> WaveCommandBuilder:
     """`effort` becomes `{effort_args}` (`-c model_reasoning_effort=<x>`; empty when None)."""
-    effort_args = f"-c model_reasoning_effort={effort}" if effort else ""
+    effort_args = ["-c", f"model_reasoning_effort={effort}"] if effort else []
 
     def builder(slice: Mapping, model_id: str, roots: Roots, cap: Path | None):
         fields = {
@@ -640,7 +682,9 @@ def make_wave_command_builder(template: str, effort: str | None = None) -> WaveC
 
 
 def validate_wave_template(template: str, label: str) -> None:
-    """AdapterConfigError unless every placeholder is in WAVE_TEMPLATE_FIELDS."""
+    """AdapterConfigError unless the template splits into a command and every
+    placeholder is in WAVE_TEMPLATE_FIELDS."""
+    _template_tokens(template, label)
     try:
         names = template_field_names(template)
     except ValueError as exc:
@@ -712,11 +756,16 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     args = parser.parse_args(argv)
 
     run = runner if runner is not None else default_runner
+    # Absolute roots: the fallback's write permission rule is an absolute-path pattern.
+    def _abs(p):
+        return Path(os.path.abspath(p)) if p is not None else None
+
+    review_root = _abs(args.review_root)
     roots = Roots(
-        project_root=args.project_root,
-        review_root=args.review_root,
-        core_root=args.core_root,
-        capture_dir=args.capture_dir or (args.review_root / "captures"),
+        project_root=_abs(args.project_root),
+        review_root=review_root,
+        core_root=_abs(args.core_root),
+        capture_dir=_abs(args.capture_dir) or (review_root / "captures"),
     )
 
     if args.role is not None:
@@ -724,10 +773,14 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
             print("Error: --role requires --role-cmd-template", file=sys.stderr)
             return 2
         builder = make_role_command_builder(args.role_cmd_template)
-        result = dispatch_role(
-            args.role, command_builder=builder, runner=run, roots=roots,
-            timeout=WORKER_SAFETY_CEILING_S,
-        )
+        try:
+            result = dispatch_role(
+                args.role, command_builder=builder, runner=run, roots=roots,
+                timeout=WORKER_SAFETY_CEILING_S,
+            )
+        except AdapterConfigError as exc:
+            print(f"Error: --role-cmd-template: {exc}", file=sys.stderr)
+            return 2
         print(json.dumps({
             "role": result.role,
             "returncode": result.returncode,
@@ -808,7 +861,7 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
             fallback_template=fallback_template,
             custom_template=args.worker_cmd_template is not None,
         )
-    except DispatchConfigError as exc:
+    except (DispatchConfigError, AdapterConfigError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     except DispatchGapError as exc:

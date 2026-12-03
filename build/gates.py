@@ -20,6 +20,7 @@ gate); a cheap template↔dispatcher structural assertion lives in
 from __future__ import annotations
 
 import re
+import shlex
 import sys
 from pathlib import Path
 
@@ -143,23 +144,50 @@ def check_codex_dispatch_template(text: str) -> list[str]:
     return out
 
 
-_BASH_FENCE_RE = re.compile(r"^```(?:bash|sh|shell)[^\n]*\n(.*?)^```", re.DOTALL | re.MULTILINE)
+_FENCE_LINE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+
+
+def _fenced_blocks(text: str) -> list[str]:
+    """Bodies of every fenced block, whatever its info string or indentation (a
+    `~~~` fence too). An unterminated fence runs to the end of the text."""
+    blocks: list[str] = []
+    opener = None
+    body: list[str] = []
+    for line in text.splitlines():
+        m = _FENCE_LINE_RE.match(line)
+        if opener is None:
+            if m:
+                opener = m.group(1)
+                body = []
+            continue
+        if (m and m.group(1)[0] == opener[0] and len(m.group(1)) >= len(opener)
+                and not m.group(2).strip()):
+            blocks.append("\n".join(body))
+            opener = None
+            continue
+        body.append(line)
+    if opener is not None:
+        blocks.append("\n".join(body))
+    return blocks
+
+
 _DISPATCH_PASS_RE = re.compile(r"dispatch\.py\b[^`]*?--pass\b", re.DOTALL)
 _FANOUT_FORBIDDEN = ("--worker-cmd-template", "--timeout", "codex exec")
 
 
 def check_codex_fanout_section(text: str) -> list[str]:
     """Step 8 must call ``dispatch.py --pass <n>`` and leave the worker command and
-    timeout to dispatch.py (adapter.json). Executable (bash) fences must not carry a
-    template override, a timeout or a raw ``codex exec``; prose may name them in a ban."""
-    fences = _BASH_FENCE_RE.findall(text)
+    timeout to dispatch.py (adapter.json). No fenced block (any language, any
+    indentation: a model may run any of them) may carry a template override, a
+    timeout or a raw ``codex exec``; prose may name them in a ban."""
+    fences = _fenced_blocks(text)
     out: list[str] = []
     if not any(_DISPATCH_PASS_RE.search(f) for f in fences):
-        out.append("fan-out section has no bash block calling `dispatch.py` with `--pass`")
+        out.append("fan-out section has no fenced block calling `dispatch.py` with `--pass`")
     for fence in fences:
         for token in _FANOUT_FORBIDDEN:
             if token in fence:
-                out.append(f"fan-out bash block carries `{token}` (the worker command and "
+                out.append(f"fan-out fenced block carries `{token}` (the worker command and "
                            "timeout come from the bundle adapter)")
     return out
 
@@ -178,21 +206,83 @@ def check_codex_worker_placeholders(template: str) -> list[str]:
     return _unknown_placeholders(template, "worker_invocation")
 
 
+# The fallback Claude CLI has no OS sandbox, so its isolation is these flags.
+FALLBACK_REQUIRED_FLAGS = ("--safe-mode", "--restricted", "--strict-mcp-config",
+                           "--no-session-persistence")
+FALLBACK_TOOLS = frozenset({"Read", "Grep", "Glob", "Write"})
+# `--tools` only sets what exists; without `dontAsk` + a path-scoped allow rule a Write
+# anywhere in the working directories (core_root included) is approved.
+FALLBACK_ALLOWED_TOOLS = frozenset({"Read", "Grep", "Glob", "Edit(/{review_root}/**)"})
+FALLBACK_PERMISSION_MODE = "dontAsk"
+_FALLBACK_FORBIDDEN_FLAGS = ("--settings", "--setting-sources", "--mcp-config", "--plugin-dir",
+                             "--plugin-url", "--agents", "--agent", "--permission-prompt-tool")
+_FALLBACK_FORBIDDEN_TOOLS = ("Bash", "Edit", "MultiEdit", "NotebookEdit", "PowerShell",
+                             "WebFetch", "WebSearch", "Agent", "Task", "Skill")
+_TOOL_LIST_FLAGS = ("--tools", "--allowedTools", "--allowed-tools")
+
+
+def _flag_values(tokens: list[str], flags: tuple) -> list[list[str]]:
+    """Values of each occurrence of a (variadic) flag: the following tokens up to the
+    next option, split on commas. `--flag=value` counts too."""
+    out: list[list[str]] = []
+    for i, tok in enumerate(tokens):
+        name, eq, inline = tok.partition("=")
+        if name not in flags:
+            continue
+        raw = [inline] if eq else []
+        if not eq:
+            for nxt in tokens[i + 1:]:
+                if nxt.startswith("-"):
+                    break
+                raw.append(nxt)
+        out.append([v.strip() for r in raw for v in r.split(",") if v.strip()])
+    return out
+
+
 def check_codex_fallback_invocation(template: str) -> list[str]:
-    """Structural assertion for the optional second-provider fallback command: it
-    runs read/write tools only (no Bash), in safe mode, with the same read-follow
-    prompt, and takes no Codex-only effort args."""
+    """Structural assertion for the optional second-provider fallback command, on its
+    shell tokens (a flag spelled inside the prompt does not count): safe/restricted
+    mode, exactly the Read/Grep/Glob/Write tools, writes approved only under
+    ``{review_root}`` in ``dontAsk`` mode, the same read-follow prompt, and no
+    Codex-only effort args."""
     out = _unknown_placeholders(template, "fallback_invocation")
+    try:
+        tokens = shlex.split(template)
+    except ValueError as exc:
+        return out + [f"fallback_invocation cannot be split into arguments: {exc}"]
     if not _CODEX_AGENT_READFOLLOW_RE.search(template):
         out.append("fallback template has no read-follow ref to `agents/security.md`")
-    for field in ("model", "review_root", "project_root"):
+    for field in ("model", "review_root", "project_root", "slice_id", "slice_config"):
         if "{" + field + "}" not in template:
             out.append(f"fallback template does not use `{{{field}}}`")
-    for flag in ("--safe-mode", "--restricted"):
-        if flag not in template:
-            out.append(f"fallback template lacks `{flag}`")
     if "{effort_args}" in template:
         out.append("fallback template must not use `{effort_args}` (Codex-only flags)")
-    if re.search(r"\bBash\b", template):
-        out.append("fallback template must not grant the Bash tool")
+    for flag in FALLBACK_REQUIRED_FLAGS:
+        if flag not in tokens:
+            out.append(f"fallback template lacks `{flag}`")
+    for tok in tokens:
+        name = tok.partition("=")[0]
+        if name.startswith(("--dangerously", "--allow-dangerously")):
+            out.append(f"fallback template must not pass `{name}`")
+        if name in _FALLBACK_FORBIDDEN_FLAGS:
+            out.append(f"fallback template must not pass `{name}`")
+    for flag in _TOOL_LIST_FLAGS:
+        for values in _flag_values(tokens, (flag,)):
+            for v in values:
+                scoped_write = flag != "--tools" and v in FALLBACK_ALLOWED_TOOLS
+                if v == "default" or (v.split("(")[0] in _FALLBACK_FORBIDDEN_TOOLS
+                                      and not scoped_write):
+                    out.append(f"fallback `{flag}` must not grant `{v}`")
+    tools = _flag_values(tokens, ("--tools",))
+    if len(tools) != 1 or set(tools[0]) != FALLBACK_TOOLS:
+        out.append(f"fallback template must pass exactly one `--tools` "
+                   f"{','.join(sorted(FALLBACK_TOOLS))}")
+    allowed = _flag_values(tokens, ("--allowedTools", "--allowed-tools"))
+    if len(allowed) != 1 or set(allowed[0]) != FALLBACK_ALLOWED_TOOLS:
+        out.append(f"fallback template must pass exactly one `--allowedTools` "
+                   f"{','.join(sorted(FALLBACK_ALLOWED_TOOLS))}")
+    modes = _flag_values(tokens, ("--permission-mode",))
+    if modes != [[FALLBACK_PERMISSION_MODE]]:
+        out.append(f"fallback template must pass exactly `--permission-mode "
+                   f"{FALLBACK_PERMISSION_MODE}`")
     return out
