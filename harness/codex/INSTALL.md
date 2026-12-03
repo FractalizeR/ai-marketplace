@@ -108,9 +108,16 @@ from the bundle's `adapter.json` and fills in the tier model and effort. The fal
 **opt-in**. When a worker's provider refuses a slice (reason `refused`) and a fallback
 model is set, the dispatcher re-runs that slice once with `fallback_invocation` through
 the Claude CLI, so it needs `claude` installed and signed in, and **the code of that
-slice leaves the primary provider for a second one**. The fallback worker has no Codex
-OS sandbox and no offline guarantee; it is limited to read/write tools (no code
-execution) in safe mode. Every attempt is recorded in `<review_root>/dispatch_log.json`.
+slice leaves the primary provider for a second one**. The fallback worker runs with
+`--safe-mode --restricted --strict-mcp-config` (no CLAUDE.md, hooks, installed
+plugins, MCP servers or user/project settings) and only the `Read`, `Grep`, `Glob` and
+`Write` tools: no shell, code execution, web access or subagents. It reads within
+`project_root`, `review_root`, `core_root`, the directory the orchestrator was started
+in and the Claude CLI's own temp directory; in `dontAsk` permission mode it may write
+only under `review_root`, and any other write is denied. Unlike a Codex worker it has **no OS sandbox
+and no offline guarantee**: the isolation is the CLI's own tool and permission checks,
+and the Claude CLI keeps its usual network access to its provider. Every attempt is
+recorded in `<review_root>/dispatch_log.json`.
 
 ## 5. Run an audit
 

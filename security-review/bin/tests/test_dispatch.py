@@ -297,10 +297,10 @@ class RoleDispatchTests(unittest.TestCase):
             roots.review_root.mkdir(parents=True, exist_ok=True)
 
             def cb(role, roots_):
-                (roots_.review_root / "CONTEXT.md").write_text("ctx", encoding="utf-8")
                 return ["recon-worker", role]
 
             def runner(argv, timeout):
+                (roots.review_root / "CONTEXT.md").write_text("ctx", encoding="utf-8")
                 return RunResult(returncode=0, stdout="", stderr="", timed_out=False)
 
             res = dp.dispatch_role("recon", command_builder=cb, runner=runner, roots=roots)
@@ -1096,7 +1096,7 @@ class RefusalFallbackTests(unittest.TestCase):
 
     def test_marker_mid_long_stderr_is_not_refusal(self):
         with tempfile.TemporaryDirectory() as d:
-            long_err = MARKER + "\n" + ("x" * (dp.REFUSAL_TAIL_BYTES + 500))
+            long_err = MARKER + "\n" + ("x" * 5000)
             roots, report, calls = self._run(
                 d, [make_slice("W1_PART1")],
                 lambda r, a: RunResult(1, "", long_err, False), fb_model="model-fb")
@@ -1194,6 +1194,10 @@ class RefusalFallbackTests(unittest.TestCase):
             self.assertEqual(fb[fb.index("--model") + 1], "model-fb")
             self.assertNotIn("Bash", fb)
             self.assertNotIn("-c", fb)
+            self.assertEqual(fb[fb.index("--tools") + 1], "Read,Grep,Glob,Write")
+            self.assertEqual(fb[fb.index("--permission-mode") + 1], "dontAsk")
+            self.assertEqual(fb[fb.index("--allowedTools") + 1],
+                             f"Read,Grep,Glob,Edit(/{d / 'review'}/**)")
             self.assertEqual(
                 (d / "review" / "captures" / "W1_PART1.capture.txt").read_text(), "claude-out")
 
@@ -1219,6 +1223,210 @@ class RefusalFallbackTests(unittest.TestCase):
                 sys.stderr = old
             self.assertEqual(rc, 2)
             self.assertEqual(calls, [])
+
+
+class RefusalFinalLineTests(unittest.TestCase):
+    """The marker counts only in codex's final error report (last non-empty line)."""
+
+    _run = RefusalFallbackTests._run
+    _journal = RefusalFallbackTests._journal
+
+    def test_marker_in_tool_echo_then_other_final_error_is_not_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = ("exec: grep -rn risk src/\n"
+                   f"src/Synthetic/Notice.php:3: // {MARKER}\n"
+                   "ERROR: stream disconnected before completion\n")
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")],
+                lambda r, a: RunResult(1, "", err, False), fb_model="model-fb")
+            self.assertEqual(report.gaps[0].gap_reason, "crash")
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(self._journal(roots)["attempts"][0]["refusal_marker_unconfirmed"])
+
+    def test_prefixed_marker_on_last_line_with_trailing_blank_lines_is_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = "working...\nERROR: " + MARKER + ".\n\n  \n"
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], lambda r, a: RunResult(1, "", err, False))
+            self.assertEqual(report.gaps[0].gap_reason, "refused")
+
+    def test_marker_error_followed_by_codex_epilogue_is_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = ("ERROR: This request has been flagged for possible cybersecurity risk.\n"
+                   "Warning: no last agent message; wrote empty content to /tmp/x/cap.txt\n"
+                   "tokens used\n1234\n")
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], lambda r, a: RunResult(1, "", err, False))
+            self.assertEqual(report.gaps[0].gap_reason, "refused")
+
+    def test_echoed_error_line_with_marker_before_other_final_error_is_not_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            err = (f"ERROR: {MARKER}\n"
+                   "exec: cat notes.txt\n"
+                   "ERROR: stream disconnected before completion\n"
+                   "tokens used\n99\n")
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")], lambda r, a: RunResult(1, "", err, False))
+            self.assertEqual(report.gaps[0].gap_reason, "crash")
+
+    def test_stdout_final_line_used_when_stderr_empty(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")],
+                lambda r, a: RunResult(1, "progress\n" + MARKER + "\n", "", False))
+            self.assertEqual(report.gaps[0].gap_reason, "refused")
+
+    def test_marker_only_on_stdout_while_stderr_ends_elsewhere_is_not_refusal(self):
+        with tempfile.TemporaryDirectory() as d:
+            roots, report, calls = self._run(
+                d, [make_slice("W1_PART1")],
+                lambda r, a: RunResult(1, MARKER + "\n", "ERROR: quota exceeded\n", False))
+            self.assertEqual(report.gaps[0].gap_reason, "crash")
+
+
+class TemplateTokenisationTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        self._out, self._err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = io.StringIO(), io.StringIO()
+
+    def tearDown(self):
+        sys.stdout, sys.stderr = self._out, self._err
+
+    def _worker(self):
+        return json.loads(REAL_ADAPTER.read_text(encoding="utf-8"))["worker_invocation"]
+
+    def test_path_with_space_stays_one_argument(self):
+        roots = Roots(Path("/tmp/synthetic dir/proj"), Path("/tmp/synthetic dir/review"),
+                      Path("/tmp/synthetic dir/core"), Path("/tmp/synthetic dir/review/captures"))
+        argv = dp.make_wave_command_builder(self._worker())(
+            make_slice("W1_PART1"), "model-a", roots, dp.capture_path(roots, "W1_PART1"))
+        self.assertEqual(argv[argv.index("-C") + 1], "/tmp/synthetic dir/proj")
+        self.assertEqual(argv[argv.index("--add-dir") + 1], "/tmp/synthetic dir/review")
+        self.assertEqual(argv[argv.index("-o") + 1],
+                         "/tmp/synthetic dir/review/captures/W1_PART1.capture.txt")
+        self.assertIn("project_root=/tmp/synthetic dir/proj", argv[-1])
+        self.assertTrue(argv[-1].startswith("read and follow /tmp/synthetic dir/core/agents/"))
+
+    def test_model_id_with_quotes_stays_one_argument(self):
+        roots = make_roots(Path("/x"))
+        model = "mo\"del'x y"
+        argv = dp.make_wave_command_builder(self._worker())(
+            make_slice("W1_PART1"), model, roots, Path("/x/cap"))
+        self.assertEqual(argv[argv.index("-m") + 1], model)
+
+    def test_effort_args_expand_to_two_or_zero_arguments(self):
+        roots = make_roots(Path("/x"))
+        with_effort = dp.make_wave_command_builder(self._worker(), "high")(
+            make_slice("W1_PART1"), "model-a", roots, Path("/x/cap"))
+        without = dp.make_wave_command_builder(self._worker())(
+            make_slice("W1_PART1"), "model-a", roots, Path("/x/cap"))
+        self.assertEqual(with_effort[:7],
+                         ["codex", "exec", "-m", "model-a", "-c",
+                          "model_reasoning_effort=high", "-C"])
+        self.assertEqual(without[:5], ["codex", "exec", "-m", "model-a", "-C"])
+        self.assertEqual(len(with_effort), len(without) + 2)
+
+    def _cli(self, d, template_args, role=False):
+        roots = Roots(d / "proj", d / "review", d / "core", d / "review" / "captures")
+        write_wave(roots, "W1_PART1", "# earlier run\n")
+        cap = dp.capture_path(roots, "W1_PART1")
+        cap.parent.mkdir(parents=True, exist_ok=True)
+        cap.write_text("earlier capture", encoding="utf-8")
+        (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+        (d / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+        calls = []
+        rc = dp.main(["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
+                      "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+                      "--core-root", str(d / "core"), "--adapter", str(REAL_ADAPTER)]
+                     + template_args, runner=lambda a, t: calls.append(a))
+        return rc, calls, roots, cap
+
+    def test_unclosed_quote_override_exits2_files_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            rc, calls, roots, cap = self._cli(
+                Path(d), ["--worker-cmd-template", 'worker "{slice_id} {model}'])
+            self.assertEqual(rc, 2)
+            self.assertEqual(calls, [])
+            self.assertTrue(dp.wave_output_path(roots, "W1_PART1").exists())
+            self.assertEqual(cap.read_text(encoding="utf-8"), "earlier capture")
+
+    def test_empty_or_blank_override_exits2_files_untouched(self):
+        for tmpl in ("", "   ", "''"):
+            with self.subTest(tmpl=tmpl), tempfile.TemporaryDirectory() as d:
+                rc, calls, roots, cap = self._cli(Path(d), ["--worker-cmd-template", tmpl])
+                self.assertEqual(rc, 2)
+                self.assertEqual(calls, [])
+                self.assertTrue(dp.wave_output_path(roots, "W1_PART1").exists())
+                self.assertTrue(cap.exists())
+
+    def test_adapter_template_with_unclosed_quote_is_config_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "a.json"
+            p.write_text(json.dumps({"worker_invocation": "w \"{slice_id}"}), encoding="utf-8")
+            with self.assertRaises(AdapterConfigError):
+                dp.load_adapter(p)
+
+    def test_bad_role_template_exits2_and_keeps_context(self):
+        for tmpl in ('recon "{review_root}', "   "):
+            with self.subTest(tmpl=tmpl), tempfile.TemporaryDirectory() as d:
+                d = Path(d)
+                (d / "review").mkdir()
+                (d / "review" / "CONTEXT.md").write_text("ctx", encoding="utf-8")
+                calls = []
+                rc = dp.main(["--role", "recon", "--role-cmd-template", tmpl,
+                              "--project-root", str(d / "proj"),
+                              "--review-root", str(d / "review"),
+                              "--core-root", str(d / "core")],
+                             runner=lambda a, t: calls.append(a))
+                self.assertEqual(rc, 2)
+                self.assertEqual(calls, [])
+                self.assertTrue((d / "review" / "CONTEXT.md").exists())
+
+    def test_relative_roots_become_absolute(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+            (d / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+            seen = []
+            old = os.getcwd()
+            os.chdir(d)
+            try:
+                dp.main(["--plan", "plan.json", "--model-map", "mm.json",
+                         "--project-root", "proj", "--review-root", "review",
+                         "--core-root", "core", "--allow-gaps",
+                         "--worker-cmd-template", "w {review_root} {capture}"],
+                        runner=lambda a, t: seen.append(list(a)) or RunResult(1, "", "", False))
+            finally:
+                os.chdir(old)
+            self.assertTrue(os.path.isabs(seen[0][1]))
+            self.assertTrue(os.path.isabs(seen[0][2]))
+
+
+class KillGroupTests(unittest.TestCase):
+    def test_oserror_other_than_lookup_falls_back_to_kill(self):
+        from unittest import mock
+        for exc in (PermissionError(1, "EPERM"), OSError(22, "EINVAL")):
+            with self.subTest(exc=type(exc).__name__):
+                proc = mock.Mock(pid=4242)
+                with mock.patch.object(dp.os, "killpg", side_effect=exc):
+                    dp._kill_group(proc)
+                proc.kill.assert_called_once_with()
+
+    def test_vanished_group_does_not_kill(self):
+        from unittest import mock
+        proc = mock.Mock(pid=4242)
+        with mock.patch.object(dp.os, "killpg", side_effect=ProcessLookupError()):
+            dp._kill_group(proc)
+        proc.kill.assert_not_called()
+
+    def test_failing_fallback_kill_is_swallowed(self):
+        from unittest import mock
+        proc = mock.Mock(pid=4242)
+        proc.kill.side_effect = ProcessLookupError()
+        with mock.patch.object(dp.os, "killpg", side_effect=PermissionError()):
+            dp._kill_group(proc)
+        proc.kill.assert_called_once_with()
 
 
 if __name__ == "__main__":
