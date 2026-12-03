@@ -4,6 +4,26 @@ All notable changes to this plugin will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.5.0] — 2026-12-03
+
+Codex fan-out hardening: the orchestrator model no longer shapes the worker command, reasoning effort travels with the tier map, and a provider refusal on a slice can be retried with a fallback model instead of becoming a coverage gap.
+
+### Added
+
+- **Reasoning effort in the tier map.** `frsr --effort <level>` (or `model_resolver.py --effort`) stores it in `.model_map.json`; it reaches the orchestrator, recon and every worker as `-c model_reasoning_effort=<level>`, so a run no longer depends on the global Codex config. `--effort config` clears it; an absent flag keeps the saved value; `--models` changes only the tiers.
+- **Fallback model for provider refusals.** `frsr --fallback <model-id>` (`none` clears) stores a fallback in the tier map. When a slice's worker ends with an established provider refusal — non-zero exit, the provider's refusal message at the tail of its output, no wave body captured — the dispatcher retries that slice once through `fallback_invocation` in `adapter.json`: a headless Claude CLI run in safe and restricted mode (no user or project CLAUDE.md, hooks, plugins or MCP; read and write tools only, no command execution). Opt-in: the audited code is then sent to a second provider, and the fallback runs without the Codex sandbox. Without a fallback the slice is a coverage gap with the new reason `refused`.
+- **`dispatch_log.json`** records, per slice, the tier, the requested model, whether the actual model is known, every attempt (primary and fallback) with its effort and outcome, and whether a custom template was used. For a Codex run, `## Run` in REPORT.md adds per-tier executed lines (on the requested model, saved by the fallback, custom template, recovered, failed) and says when the effort was passed per process; `findings.json` gains an additive `run.slices` key (`schema_version` stays 1). Step 3 removes a previous run's journal.
+- **fr-audit-triage 0.6.0: related-issues channel.** A verifier records a real problem of a different class, noticed while verifying a unit, in `.work/verify/<unit_id>.related.md`; `INDEX.md` gains `## Related issues found during verification`, and Phase 6 labels each item as a duplicate of a unit or a lead outside `findings.json`. These items never enter a unit.
+
+### Changed
+
+- **The worker command comes from the bundle.** `dispatch.py` builds the wave worker argv from `adapter.json` (`worker_invocation`, now executable: it carries the `mode` and `effort_args` fields the dispatcher fills). The step 8 template no longer contains a command string and forbids passing a template override or a timeout and rewriting the worker command or prompt; `--worker-cmd-template` remains an override that the journal marks. Build gates check the fan-out bash blocks, the fallback invocation and that adapter placeholders are fields the dispatcher fills.
+- **No per-slice timeout option.** The dispatcher CLI drops `--timeout`; a fixed safety ceiling guards against a hung worker, and a timeout now kills the worker's whole process group. `--capture-dir` defaults to `<review_root>/captures`.
+
+### Fixed
+
+- **A broken template no longer deletes a pass's files first**: templates are validated before the dispatcher removes the pass's wave and capture files.
+
 ## [5.4.0] — 2026-10-05
 
 Coverage and perspective mechanisms adapted from the public material of two vendor security scanners (ideas only, own wording); the measured pain in our runs is recall, not false positives.
