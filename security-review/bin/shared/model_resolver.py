@@ -7,18 +7,26 @@ guessing: a bad guess (both tiers on one weak model) only shows up hours later
 as crashed waves, so the ids are always supplied by the operator.
 
 Source of the map, in precedence order:
-  1. `--models high=<id>,fast=<id>` (both tiers required) — overwrites the file;
+  1. `--models high=<id>,fast=<id>` (both tiers required) — replaces the tiers;
   2. an existing valid `<review_root>/.model_map.json` (re-run / resume);
   3. otherwise exit 2.
 
+Optional per-run fields, saved in the same map:
+  `--effort <level>` (token `[a-z]+`; `config` clears) and
+  `--fallback <model-id>` (`none` clears). An absent flag keeps the saved value;
+  `--models` changes only the tiers. Without `--models` the two flags update just
+  their own field of a usable saved map (no saved map → error).
+
 CLI:
     python3 <core_root>/bin/shared/model_resolver.py --review-root P
-        [--models high=<id>,fast=<id>]
+        [--models high=<id>,fast=<id>] [--effort <level>] [--fallback <id>]
     stdout = the resolved map as JSON. exit 0 ok / 2 ResolverError.
 
-Side-effect-free modes (for launchers): `--check --models SPEC` validates the spec
-exactly as a real run would; `--describe --review-root P` prints
-`{"status": ..., "high": ..., "fast": ...}` for the saved map.
+Side-effect-free modes (for launchers): `--check [--models SPEC] [--effort E]
+[--fallback F] [--review-root P]` validates the combination exactly as a real run
+would (the saved map at P supplies what the flags leave unset); `--describe
+--review-root P` prints the saved map's status, tiers, `effort`, `fallback_model`
+and `effective_effort_source` (`map` | `config`).
 
 stdlib only.
 """
@@ -28,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -42,6 +51,20 @@ from shared.contracts import ResolverError  # noqa: E402
 LABEL_TO_TIER = {"opus": "high", "sonnet": "fast"}
 TIERS = ("high", "fast")
 
+EFFORT_RE = re.compile(r"^[a-z]+$")
+EFFORT_CLEAR = "config"
+FALLBACK_CLEAR = "none"
+
+
+class _Unset:
+    """Sentinel: the flag was not given, keep the saved value."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = _Unset()
+
 MISSING_MODELS_HINT = (
     "model tiers are not set; pass --models high=<id>,fast=<id> "
     "(list the available ids with `codex debug models`)"
@@ -50,17 +73,25 @@ MISSING_MODELS_HINT = (
 
 @dataclass(frozen=True)
 class TierMap:
-    """Concrete model ids for the two tiers."""
+    """Concrete model ids for the two tiers plus optional per-run settings."""
 
     high: str
     fast: str
+    effort: str | None = None
+    fallback_model: str | None = None
 
     def as_dict(self) -> dict:
-        return {"high": self.high, "fast": self.fast}
+        out = {"high": self.high, "fast": self.fast}
+        if self.effort is not None:
+            out["effort"] = self.effort
+        if self.fallback_model is not None:
+            out["fallback_model"] = self.fallback_model
+        return out
 
     @classmethod
     def from_dict(cls, d: dict) -> "TierMap":
-        return cls(high=d["high"], fast=d["fast"])
+        return cls(high=d["high"], fast=d["fast"],
+                   effort=d.get("effort"), fallback_model=d.get("fallback_model"))
 
 
 def _model_map_path(review_root: Path) -> Path:
@@ -114,6 +145,14 @@ def inspect_tier_map_file(path: Path) -> tuple[str, TierMap | None]:
         return "invalid", None
     if "provenance" in data:
         return "ignored-pre-5.0", None
+    effort = data.get("effort")
+    if effort is not None and not (isinstance(effort, str) and EFFORT_RE.match(effort)):
+        return "invalid", None
+    fallback = data.get("fallback_model")
+    if fallback is not None and not (
+            isinstance(fallback, str) and fallback
+            and not any(ch.isspace() for ch in fallback)):
+        return "invalid", None
     return "usable", TierMap.from_dict(data)
 
 
@@ -159,16 +198,64 @@ def parse_cli_models(spec: str) -> TierMap:
     return TierMap.from_dict(out)
 
 
-def resolve(*, review_root: Path, models: str | None) -> TierMap:
-    """`--models` wins and is persisted; else the persisted map; else error."""
-    if models:
-        tier_map = parse_cli_models(models)
-        persist(tier_map, review_root)
-        return tier_map
-    persisted = load_persisted(review_root)
-    if persisted is None:
+def parse_cli_effort(spec: str) -> str | None:
+    """`<level>` -> level; `config` -> None (clear: workers use the Codex config)."""
+    spec = spec.strip()
+    if spec == EFFORT_CLEAR:
+        return None
+    if not EFFORT_RE.match(spec):
+        raise ResolverError(
+            f"invalid --effort {spec!r}: expected a lowercase level token "
+            f"(letters only), or '{EFFORT_CLEAR}' to clear it")
+    return spec
+
+
+def parse_cli_fallback(spec: str) -> str | None:
+    """`<model-id>` -> id; `none` -> None (clear). Empty is an error, not a clear."""
+    spec = spec.strip()
+    if not spec:
+        raise ResolverError(
+            f"empty --fallback; pass a model id, or '{FALLBACK_CLEAR}' to clear it")
+    if spec == FALLBACK_CLEAR:
+        return None
+    if any(ch.isspace() for ch in spec):
+        raise ResolverError(f"invalid --fallback {spec!r}: a model id has no whitespace")
+    return spec
+
+
+def compute(*, review_root: Path | None, models: str | None = None,
+            effort=UNSET, fallback=UNSET) -> TierMap:
+    """The map a real run would use, without writing. `effort`/`fallback` are
+    already-parsed values (None clears, UNSET keeps the saved one)."""
+    saved = load_persisted(review_root) if review_root is not None else None
+    if models is not None:
+        base = parse_cli_models(models)
+        if saved is not None:
+            base = TierMap(base.high, base.fast, saved.effort, saved.fallback_model)
+    elif saved is None:
+        if effort is not UNSET or fallback is not UNSET:
+            raise ResolverError(
+                "--effort/--fallback update a saved map, and there is none; "
+                "set the tiers first with --models high=<id>,fast=<id>")
         raise ResolverError(MISSING_MODELS_HINT)
-    return persisted
+    else:
+        base = saved
+    return TierMap(
+        base.high, base.fast,
+        base.effort if effort is UNSET else effort,
+        base.fallback_model if fallback is UNSET else fallback,
+    )
+
+
+def resolve(*, review_root: Path, models: str | None = None,
+            effort=UNSET, fallback=UNSET) -> TierMap:
+    """`--models` replaces the tiers; `effort`/`fallback` set or clear their field;
+    whatever is left out keeps the saved value. Written only when a flag was given."""
+    tier_map = compute(review_root=review_root, models=models, effort=effort,
+                       fallback=fallback)
+    if models is not None or effort is not UNSET or fallback is not UNSET:
+        persist(tier_map, review_root)
+    return tier_map
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,20 +263,37 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--review-root", type=Path, default=None,
                         help="Where .model_map.json lives")
     parser.add_argument("--models", default=None,
-                        help="high=<id>,fast=<id> (both required); overwrites the saved map")
+                        help="high=<id>,fast=<id> (both required); replaces the saved tiers, keeps saved effort/fallback")
+    parser.add_argument("--effort", default=None,
+                        help="reasoning effort passed to every process (token [a-z]+); "
+                             "'config' clears it; absent keeps the saved value")
+    parser.add_argument("--fallback", default=None,
+                        help="fallback model id (Claude CLI); 'none' clears it; "
+                             "absent keeps the saved value")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true",
-                      help="only validate --models exactly as a real run would; writes nothing")
+                      help="only validate --models/--effort/--fallback exactly as a real run "
+                           "would (--review-root supplies the saved map); writes nothing")
     mode.add_argument("--describe", action="store_true",
                       help="only report the saved map's status for --review-root "
                            "(usable | absent | invalid | ignored-pre-5.0) and its tier ids")
     args = parser.parse_args(argv)
 
+    try:
+        effort = UNSET if args.effort is None else parse_cli_effort(args.effort)
+        fallback = UNSET if args.fallback is None else parse_cli_fallback(args.fallback)
+    except ResolverError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
     if args.check:
-        if args.models is None:
-            parser.error("--check needs --models")
+        if args.models is None and effort is UNSET and fallback is UNSET:
+            parser.error("--check needs --models, --effort or --fallback")
+        if args.models is None and args.review_root is None:
+            parser.error("--check without --models needs --review-root (the saved map)")
         try:
-            tier_map = parse_cli_models(args.models)
+            tier_map = compute(review_root=args.review_root, models=args.models,
+                               effort=effort, fallback=fallback)
         except ResolverError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -198,16 +302,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.review_root is None:
         parser.error("--review-root is required")
     if args.describe:
+        if args.models is not None or args.effort is not None or args.fallback is not None:
+            parser.error("--describe takes only --review-root")
         status, tier_map = inspect_persisted(args.review_root)
         report = {"status": status}
         if tier_map is not None:
             report["high"] = tier_map.high
             report["fast"] = tier_map.fast
+            report["effort"] = tier_map.effort
+            report["fallback_model"] = tier_map.fallback_model
+            report["effective_effort_source"] = "map" if tier_map.effort else "config"
         print(json.dumps(report, sort_keys=True))
         return 0
 
     try:
-        tier_map = resolve(review_root=args.review_root, models=args.models)
+        tier_map = resolve(review_root=args.review_root, models=args.models,
+                           effort=effort, fallback=fallback)
     except ResolverError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
