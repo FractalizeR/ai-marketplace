@@ -1,7 +1,8 @@
 {
   "entrypoint_kind": "skill",
   "fanout": "external_process",
-  "worker_invocation": "codex exec -m {model} -C {project_root} -s workspace-write --add-dir {review_root} --skip-git-repo-check -o {capture} \"read and follow {core_root}/agents/security.md then audit this slice: review_root={review_root} project_root={project_root} core_root={core_root} slice_id={slice_id} slice_config={slice_config} mode={mode}\"",
+  "worker_invocation": "codex exec -m {model} {effort_args} -C {project_root} -s workspace-write --add-dir {review_root} --skip-git-repo-check -o {capture} \"read and follow {core_root}/agents/security.md then audit this slice: review_root={review_root} project_root={project_root} core_root={core_root} slice_id={slice_id} slice_config={slice_config} mode={mode}\"",
+  "fallback_invocation": "env CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude -p \"read and follow {core_root}/agents/security.md then audit this slice: review_root={review_root} project_root={project_root} core_root={core_root} slice_id={slice_id} slice_config={slice_config} mode={mode}\" --model {model} --safe-mode --restricted --strict-mcp-config --no-session-persistence --add-dir {project_root} --add-dir {review_root} --add-dir {core_root} --allowedTools Read Grep Glob Write --output-format text",
   "core_root": "${FR_SECURITY_CORE_ROOT}",
   "interactive_gates": [],
   "checkpoint_binding": null,

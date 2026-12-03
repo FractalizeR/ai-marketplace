@@ -10,6 +10,8 @@ stdlib only.
 
 from __future__ import annotations
 
+import re
+import string
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -87,3 +89,26 @@ class DispatchGapError(Exception):
 
 class ResolverError(Exception):
     """Model tier map missing or malformed."""
+
+
+# Placeholders a wave-worker command template (adapter `worker_invocation` /
+# `fallback_invocation`, or a `--worker-cmd-template` override) may use. `dispatch`
+# formats exactly these; build gates read the same set.
+WAVE_TEMPLATE_FIELDS = frozenset({
+    "model", "project_root", "review_root", "core_root", "slice_id",
+    "capture", "slice_config", "mode", "effort_args",
+})
+
+
+def template_field_names(template: str) -> set:
+    """Placeholder names used by a `str.format` template; ValueError on bad syntax."""
+    names = set()
+    for _lit, field, _spec, _conv in string.Formatter().parse(template):
+        if field is not None:
+            names.add(re.split(r"[.\[]", field, maxsplit=1)[0])
+    return names
+
+
+class AdapterConfigError(Exception):
+    """adapter.json missing/unreadable/invalid, or a worker template with an
+    unknown placeholder. Raised before any worker is launched."""
