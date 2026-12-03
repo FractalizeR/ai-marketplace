@@ -32,14 +32,14 @@ make install-codex      # build + register a self-hosted Codex marketplace + ins
 make help               # list all targets (build-codex, check, test-*)
 ```
 
-`make install-launchers` additionally puts an `frsr` command on your `PATH` (default `~/.local/bin`) so you can run an audit from any directory — it sets `FR_SECURITY_CORE_ROOT`, saves the model tiers (on a `--go` run), and invokes Codex:
+`make install-launchers` additionally puts an `frsr` command on your `PATH` (default `~/.local/bin`) so you can run an audit from any directory — it sets `FR_SECURITY_CORE_ROOT`, saves the model tiers, effort and fallback (on a `--go` run), and invokes Codex:
 
 ```bash
 frsr project --models high=<id>,fast=<id>           # prints the prepared command; add --go to run
 frsr project --models high=<id>,fast=<id> -- --quick --no-console   # orchestrator flags go after --
 ```
 
-`--models` (comma-separated, spaces around `,` and `=` are tolerated; list the ids with `codex debug models`) is required until a `--go` run has saved the tier map for that review directory; later runs may drop it. The bundle lands in `dist/` (gitignored), so each machine builds its own. The installer prints the `FR_SECURITY_CORE_ROOT` export for the session where you run an audit without `frsr` — do **not** put it in your shell rc globally.
+`--models` (comma-separated, spaces around `,` and `=` are tolerated; list the ids with `codex debug models`) is required until a `--go` run has saved the tier map for that review directory; later runs may drop it. `--effort <level>` sets the reasoning effort for recon and every worker (`config` returns to the `config.toml` value), and `--fallback <model-id>` opts in to re-running a slice the provider refused through the Claude CLI (`none` turns it off) — note that slice's code then goes to a second provider. The worker command itself comes from the bundle's `adapter.json`, read by the dispatcher at run time. The bundle lands in `dist/` (gitignored), so each machine builds its own. The installer prints the `FR_SECURITY_CORE_ROOT` export for the session where you run an audit without `frsr` — do **not** put it in your shell rc globally.
 
 The [multi-environment guide](./docs/multi-environment.md) is the big picture — architecture, model tiering, the offline posture, and troubleshooting. The exact install steps, model setup, and permissions are in [`harness/codex/INSTALL.md`](./harness/codex/INSTALL.md).
 

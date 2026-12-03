@@ -166,6 +166,9 @@ def _iter_refs(text):
         yield m.group(1)
 
 
+_DROP = object()
+
+
 class CodexConfigTests(unittest.TestCase):
     def test_authored_configs_valid(self):
         self.assertEqual(bundle.validate_codex_configs(HARNESS_ROOT), [])
@@ -210,6 +213,41 @@ class CodexConfigTests(unittest.TestCase):
         adapter = json.loads((HARNESS_ROOT / "adapter.json").read_text(encoding="utf-8"))
         self.assertEqual(adapter["interactive_gates"], [])
         self.assertIsNone(adapter["checkpoint_binding"])
+
+
+class AdapterValidationTests(unittest.TestCase):
+    def _problems(self, **patch):
+        adapter = json.loads((HARNESS_ROOT / "adapter.json").read_text(encoding="utf-8"))
+        for k, v in patch.items():
+            if v is _DROP:
+                adapter.pop(k, None)
+            else:
+                adapter[k] = v
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "adapter.json"
+            path.write_text(json.dumps(adapter), encoding="utf-8")
+            return bundle._validate_codex_adapter(path)
+
+    def test_real_adapter_is_clean(self):
+        self.assertEqual(self._problems(), [])
+
+    def test_fallback_is_optional(self):
+        self.assertEqual(self._problems(fallback_invocation=_DROP), [])
+
+    def test_fallback_must_be_a_nonempty_string(self):
+        for bad in (5, "", "  "):
+            with self.subTest(bad=bad):
+                self.assertTrue(any("fallback_invocation" in p
+                                    for p in self._problems(fallback_invocation=bad)))
+
+    def test_bad_fallback_is_reported(self):
+        problems = self._problems(fallback_invocation="claude -p x --model {model}")
+        self.assertTrue(any("--safe-mode" in p for p in problems), problems)
+
+    def test_unknown_placeholder_in_worker_template_is_reported(self):
+        adapter = json.loads((HARNESS_ROOT / "adapter.json").read_text(encoding="utf-8"))
+        problems = self._problems(worker_invocation=adapter["worker_invocation"] + " {bogus}")
+        self.assertTrue(any("bogus" in p for p in problems), problems)
 
 
 class InstallDocTests(unittest.TestCase):

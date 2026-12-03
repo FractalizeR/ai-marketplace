@@ -12,9 +12,9 @@ One safety net for both passes of step 8: after each dispatcher call the dispatc
 Read the dispatcher's JSON result (`{all_present, results, gaps:[slice_id...]}`) and `dispatch_gaps.json` to print a one-line status per slice:
 - `✓ <slice_id>: saved findings` — wave file present
 - `⚠ <slice_id>: worker wrote no file, recovered from captured stdout` — safety net fired
-- `✗ <slice_id>: coverage gap (<timeout|crash|missing_write>)` — unrecoverable, recorded in dispatch_gaps.json
+- `✗ <slice_id>: coverage gap (<timeout|refused|crash|missing_write>)` — unrecoverable, recorded in dispatch_gaps.json
 
-We do not retry workers. Continue with the remaining slices.
+A slice the dispatcher saved with its configured fallback worker is an ordinary success (wave file present, item 1) — print it as `✓`; `dispatch_log.json` records the fallback if you want to mention it. `refused` means the provider declined the slice and no fallback saved it (none configured, or it failed too). We do not retry workers. Continue with the remaining slices.
 
 Finish items 1–3 for every pass-1 slice before launching pass 2 (step 8's barrier): a pass-1 finding recovered only after pass 2 started is invisible to the `WSWEEP_` workers.
 

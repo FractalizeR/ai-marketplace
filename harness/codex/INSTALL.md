@@ -41,7 +41,7 @@ dist/codex/                                   # = the dir you register with code
     core/                                     # = $FR_SECURITY_CORE_ROOT
       bin/  checklists/
       agents/security.md  agents/security-recon.md
-    adapter.json                              # build metadata (not read by Codex at runtime)
+    adapter.json                              # worker command templates; read by dispatch.py at run time
     INSTALL.md                                # this file
 ```
 
@@ -96,6 +96,22 @@ Both tiers are required. This writes `<review_root>/.model_map.json`, which late
 runs reuse; pass `--models` again to change it. With neither `--models` nor a saved
 map the resolver exits 2, and the audit stops before recon.
 
+Two optional fields live in the same map. `--effort <level>` (a lowercase token such
+as `high`; `config` clears it) is passed to every worker and to recon as
+`-c model_reasoning_effort=<level>`; without it the effort comes from `config.toml`.
+`--fallback <model-id>` (`none` clears it) turns on the provider-refusal fallback.
+An absent flag keeps the saved value, `--models` changes only the tiers, and the two
+flags alone update just their own field of an existing map.
+
+The worker command is not written by the skill: `dispatch.py` takes `worker_invocation`
+from the bundle's `adapter.json` and fills in the tier model and effort. The fallback is
+**opt-in**. When a worker's provider refuses a slice (reason `refused`) and a fallback
+model is set, the dispatcher re-runs that slice once with `fallback_invocation` through
+the Claude CLI, so it needs `claude` installed and signed in, and **the code of that
+slice leaves the primary provider for a second one**. The fallback worker has no Codex
+OS sandbox and no offline guarantee; it is limited to read/write tools (no code
+execution) in safe mode. Every attempt is recorded in `<review_root>/dispatch_log.json`.
+
 ## 5. Run an audit
 
 Start a Codex session (or `codex exec`) and invoke the orchestrator skill
@@ -114,8 +130,9 @@ Its own options come first; orchestrator flags go after `--`:
 frsr project --models high=<id>,fast=<id> --go -- --no-console --quick
 ```
 
-Before running, `frsr` prints both tiers and the `model_reasoning_effort` in effect
-(workers inherit it from `config.toml`), and warns when the high tier differs from
+Before running, `frsr` prints both tiers, the reasoning effort in effect (from
+`--effort` or the saved map, else `config.toml`) and the fallback model if one is set,
+and warns when the high tier differs from
 `model` there. It also records the high tier as the orchestrator model in the run
 snapshot (`## Run` in REPORT.md); an orchestrator started by hand runs on the
 session's model, which is recorded only if it states its exact id, else `unknown`.

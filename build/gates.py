@@ -20,6 +20,14 @@ gate); a cheap template↔dispatcher structural assertion lives in
 from __future__ import annotations
 
 import re
+import sys
+from pathlib import Path
+
+# The engine's contracts module is stdlib-only; the adapter placeholder set lives there.
+_SHARED_DIR = str(Path(__file__).resolve().parent.parent / "security-review" / "bin" / "shared")
+if _SHARED_DIR not in sys.path:
+    sys.path.insert(0, _SHARED_DIR)
+from contracts import WAVE_TEMPLATE_FIELDS, template_field_names  # noqa: E402
 
 # (label, pattern) of Claude-specific tokens that must never survive into a Codex
 # artifact. Kept independent of the substitution in derive.py on purpose.
@@ -41,11 +49,13 @@ _CODEX_ORCH_XREF_RE = re.compile(r"(?<![\w-])security-project\.md\b")
 _SKILL_NAME_RE = re.compile(r"(?m)^name:[^\S\n]*(.*)$")
 _SKILL_DESC_RE = re.compile(r"(?m)^description:[^\S\n]*(.*)$")
 
-# Templated sections whose template MUST wire an external-process dispatch.
+# Templated sections whose template MUST wire an external-process dispatch itself.
+# The fan-out section (8) does not: dispatch.py builds the worker command from the
+# bundle adapter, see ``check_codex_fanout_section``.
 DISPATCH_ANCHORS = frozenset({
     "4-recon-phase",
-    "8-parallel-worker-launch",
 })
+FANOUT_ANCHOR = "8-parallel-worker-launch"
 
 
 def _leak_violations(text: str) -> list[str]:
@@ -130,4 +140,59 @@ def check_codex_dispatch_template(text: str) -> list[str]:
     if re.search(r"\$\{FR_SECURITY_CORE_ROOT\}/agents/", text):
         out.append("read-follow path uses ${FR_SECURITY_CORE_ROOT}/agents (str.format KeyError) — "
                    "use the {core_root} dispatch placeholder")
+    return out
+
+
+_BASH_FENCE_RE = re.compile(r"^```(?:bash|sh|shell)[^\n]*\n(.*?)^```", re.DOTALL | re.MULTILINE)
+_DISPATCH_PASS_RE = re.compile(r"dispatch\.py\b[^`]*?--pass\b", re.DOTALL)
+_FANOUT_FORBIDDEN = ("--worker-cmd-template", "--timeout", "codex exec")
+
+
+def check_codex_fanout_section(text: str) -> list[str]:
+    """Step 8 must call ``dispatch.py --pass <n>`` and leave the worker command and
+    timeout to dispatch.py (adapter.json). Executable (bash) fences must not carry a
+    template override, a timeout or a raw ``codex exec``; prose may name them in a ban."""
+    fences = _BASH_FENCE_RE.findall(text)
+    out: list[str] = []
+    if not any(_DISPATCH_PASS_RE.search(f) for f in fences):
+        out.append("fan-out section has no bash block calling `dispatch.py` with `--pass`")
+    for fence in fences:
+        for token in _FANOUT_FORBIDDEN:
+            if token in fence:
+                out.append(f"fan-out bash block carries `{token}` (the worker command and "
+                           "timeout come from the bundle adapter)")
+    return out
+
+
+def _unknown_placeholders(template: str, label: str) -> list[str]:
+    try:
+        names = template_field_names(template)
+    except ValueError as exc:
+        return [f"{label} is not a valid format template: {exc}"]
+    unknown = sorted(names - WAVE_TEMPLATE_FIELDS)
+    return [f"{label} uses unknown placeholders: {unknown}"] if unknown else []
+
+
+def check_codex_worker_placeholders(template: str) -> list[str]:
+    """Placeholders of ``worker_invocation`` must be known to dispatch.py."""
+    return _unknown_placeholders(template, "worker_invocation")
+
+
+def check_codex_fallback_invocation(template: str) -> list[str]:
+    """Structural assertion for the optional second-provider fallback command: it
+    runs read/write tools only (no Bash), in safe mode, with the same read-follow
+    prompt, and takes no Codex-only effort args."""
+    out = _unknown_placeholders(template, "fallback_invocation")
+    if not _CODEX_AGENT_READFOLLOW_RE.search(template):
+        out.append("fallback template has no read-follow ref to `agents/security.md`")
+    for field in ("model", "review_root", "project_root"):
+        if "{" + field + "}" not in template:
+            out.append(f"fallback template does not use `{{{field}}}`")
+    for flag in ("--safe-mode", "--restricted"):
+        if flag not in template:
+            out.append(f"fallback template lacks `{flag}`")
+    if "{effort_args}" in template:
+        out.append("fallback template must not use `{effort_args}` (Codex-only flags)")
+    if re.search(r"\bBash\b", template):
+        out.append("fallback template must not grant the Bash tool")
     return out
