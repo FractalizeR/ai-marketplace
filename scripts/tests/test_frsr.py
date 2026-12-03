@@ -133,6 +133,34 @@ class FrsrTests(unittest.TestCase):
             self.assertNotIn("Prepared Codex command", out)
         self.assert_project_empty()
 
+    def _fake_resolver(self, body):
+        path = (self.repo / "dist/codex/plugins/fr-security-review/core/bin/shared/"
+                "model_resolver.py")
+        path.write_text(body)
+
+    def test_failed_check_shows_the_final_error_and_keeps_warnings_apart(self):
+        self._fake_resolver(
+            "import sys\n"
+            "print('Warning: synthetic ignored map', file=sys.stderr)\n"
+            "print('Error: synthetic bad option', file=sys.stderr)\n"
+            "sys.exit(2)\n")
+        rc, out, err = self.run_frsr("project", "--models", "high=a,fast=b")
+        self.assertEqual(rc, 2)
+        self.assertIn("frsr: invalid options: synthetic bad option", err)
+        self.assertIn("Warning: synthetic ignored map", err)
+        self.assertNotIn("invalid options: Warning", err)
+        self.assertNotIn("Error: synthetic", err)
+
+    def test_failed_describe_shows_resolver_stderr(self):
+        self._fake_resolver(
+            "import sys\n"
+            "print('Error: synthetic unreadable map', file=sys.stderr)\n"
+            "sys.exit(2)\n")
+        rc, out, err = self.run_frsr("project")
+        self.assertEqual(rc, 2)
+        self.assertIn("synthetic unreadable map", err)
+        self.assertIn("could not read the saved model map", err)
+
     def test_models_with_spaces_accepted_like_the_resolver(self):
         rc, out, err = self.run_frsr("--models", " high = big , fast = small ", "--", "--quick")
         self.assertEqual(rc, 0, err)
