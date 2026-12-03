@@ -41,6 +41,7 @@ security-tickets-<label>/
     grouping.v<N>.json        # a grouping.json superseded by Phase 4.5 re-disposition, kept for traceability
     bundles/<unit>.md         # Phase 3: parse_findings.py's per-unit bundle (constituent finding bodies + record manifest)
     verify/<unit>.json        # sidecar v2: disposition, severity before/after, per-record_id verification status + hardening_reclass decision
+    verify/<unit>.related.md  # optional: problems of a different class the verifier noticed in passing; copied verbatim into INDEX.md, never a unit or a verdict
     verdicts.json             # --verdicts-in payload for fr-security-review, see below
     TRACKER_DEDUP.md          # only when tracker filing was actually run
     prev-<N>/                 # a prior run's whole output tree, moved aside by --archive-previous before a fresh run

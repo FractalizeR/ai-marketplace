@@ -720,6 +720,39 @@ def _record_detail(r: Record) -> str:
     return f"{r.severity or '—'} {r.category or ''}".strip()
 
 
+RELATED_SUFFIX = ".related.md"
+_BULLET_RE = re.compile(r"^\s*[-*+]\s+\S")
+
+
+def collect_related(verify_dir: Path, grouping: dict) -> tuple[dict[str, str], list[str]]:
+    """Read `<unit_id>.related.md` files from `verify_dir`. -> (unit_id -> text
+    of units present in `grouping`, orphan unit_ids). Blank files are ignored.
+    Purely informational: nothing here affects validation or verdicts."""
+    related: dict[str, str] = {}
+    orphans: list[str] = []
+    if not verify_dir.is_dir():
+        return related, orphans
+    for p in sorted(verify_dir.glob(f"*{RELATED_SUFFIX}")):
+        if not p.is_file():
+            continue
+        unit_id = p.name[: -len(RELATED_SUFFIX)]
+        try:
+            text = p.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not text:
+            continue
+        if unit_id in grouping:
+            related[unit_id] = text
+        else:
+            orphans.append(unit_id)
+    return related, orphans
+
+
+def _related_count(text: str) -> int:
+    return sum(1 for line in text.splitlines() if _BULLET_RE.match(line)) or 1
+
+
 def emit_index(
     records: list[Record],
     grouping: dict,
@@ -727,6 +760,7 @@ def emit_index(
     *,
     priority_map: dict | None = None,
     header: dict | None = None,
+    related: dict[str, str] | None = None,
 ) -> str:
     """Build INDEX.md v2's text. Assumes `sidecars` already passed
     `validate_all` (the CLI never calls this otherwise).
@@ -735,6 +769,9 @@ def emit_index(
     priority>, "triage": <triage_bucket_priority>}`; the priority column
     exists only when it is given. `header`: `audit_root`,
     `findings_json_sha256`, `project_root`, `project_root_resolved`.
+    `related`: unit_id -> verbatim text of the verifier's `.related.md` (units
+    in `grouping` only); the section and the header count exist only when
+    it is non-empty.
 
     Every record appears in Traceability by `record_id`, with its own status
     -- records sharing a `sink_hash` are never conflated."""
@@ -800,8 +837,14 @@ def emit_index(
         f"- hardening: needs decision {sum(1 for r in records if needs_reclass_decision(r))}, "
         f"defect {len(defects)} (real {sum(1 for loc, r in defects if counts_as_real(loc, r))}), "
         f"observation {observations}, spot-check {len(spot_check)}",
-        "",
     ]
+    related = {u: t for u, t in (related or {}).items() if u in grouping and t.strip()}
+    if related:
+        lines.append(
+            f"- related issues found during verification: {sum(_related_count(t) for t in related.values())} "
+            f"in {len(related)} unit(s)"
+        )
+    lines.append("")
 
     # 2. Work units.
     lines += ["## Work units", ""]
@@ -888,6 +931,19 @@ def emit_index(
     else:
         lines.append("None.")
     lines.append("")
+
+    # 6b. Verifier side-channel: problems of another class noticed in passing.
+    if related:
+        lines += [
+            "## Related issues found during verification",
+            "",
+            "Written by the verifier, verbatim. Not part of any unit and not verdicts: "
+            "label each as a duplicate of a unit or a lead outside findings.json (Phase 6).",
+            "",
+        ]
+        for u in sorted(related, key=lambda u: (sidecars.get(u, {}).get("unit_file") or u)):
+            label = sidecars.get(u, {}).get("unit_file") or u
+            lines += [f"### `{label}` (unit `{u}`)", "", related[u], ""]
 
     # 7. Traceability.
     lines += [
@@ -1109,7 +1165,14 @@ def main(argv: list[str] | None = None) -> int:
         "project_root": raw_root,
         "project_root_resolved": parsed.get("project_root_resolved"),
     }
-    index_text = emit_index(records, grouping, sidecars, priority_map=priority_map, header=header)
+    related, related_orphans = collect_related(verify_dir, grouping)
+    for orphan in related_orphans:
+        print(
+            f"Warning: {orphan}{RELATED_SUFFIX} belongs to a unit not in grouping.json; skipped "
+            f"(delete it if the unit was removed)",
+            file=sys.stderr,
+        )
+    index_text = emit_index(records, grouping, sidecars, priority_map=priority_map, header=header, related=related)
     verdicts_result = emit_verdicts(records, sidecars)
     verdicts_payload = {
         "schema_version": 1,
