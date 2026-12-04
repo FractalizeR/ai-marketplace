@@ -15,7 +15,6 @@ DIST="$REPO/dist/codex"
 PLUGIN_DIR="$DIST/plugins/fr-security-review"
 MARKET="fractalizer-marketplace"
 PLUGIN="fr-security-review"
-CACHEBUST="$HOME/.codex/skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py"
 
 command -v codex >/dev/null || { echo "error: 'codex' CLI not found on PATH" >&2; exit 1; }
 
@@ -29,18 +28,13 @@ else
   codex plugin marketplace add "$DIST"
 fi
 
-# If the plugin is already installed, a plain rebuild won't be picked up (Codex
-# caches by version) — bump the cachebuster in the registered dist path first.
+# Codex caches an installed plugin by manifest version, so a rebuild of the same
+# version is not picked up: bump the cachebuster in the registered dist path first.
 # NB: match "…@market <spaces> installed" — the "not installed" status has "not"
 # in that slot, so it must not trip the update branch.
 if codex plugin list 2>/dev/null | grep -qE "${PLUGIN}@${MARKET}[[:space:]]+installed"; then
-  if [ -f "$CACHEBUST" ]; then
-    echo "==> Plugin already installed — bumping cachebuster for the update"
-    python3 "$CACHEBUST" "$PLUGIN_DIR"
-  else
-    echo "==> WARNING: plugin installed but cachebuster tool not found;" >&2
-    echo "    the reinstall below may be a no-op. See harness/codex/INSTALL.md §6." >&2
-  fi
+  echo "==> Plugin already installed — bumping cachebuster for the update"
+  python3 "$REPO/scripts/codex_cachebuster.py" "$PLUGIN_DIR"
 fi
 
 echo "==> Installing/updating plugin '${PLUGIN}@${MARKET}'"
