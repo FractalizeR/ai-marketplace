@@ -601,7 +601,9 @@ class RunSnapshotCliTests(_CliFixture, unittest.TestCase):
                 "custom_template": not known, "pass": 1, "attempts": attempts,
                 "outcome": attempts[-1]["outcome"]}
 
-    def test_journal_adds_executed_lines_effort_and_run_slices(self):
+    def test_legacy_journal_with_fallback_attempt_renders(self):
+        # A 5.5.x journal (the provider-refusal fallback was removed in 5.6.0) still
+        # renders, and `fallback_used` stays in findings.json.
         with tempfile.TemporaryDirectory() as td:
             tmpdir = Path(td)
             self._mk_sliced_waves(tmpdir)
@@ -622,6 +624,25 @@ class RunSnapshotCliTests(_CliFixture, unittest.TestCase):
             self.assertEqual(slices["W2_PART1"]["outcome"], "recovered")
             self.assertEqual(payload["run"]["reasoning_effort"], "high")
             self.assertEqual(payload["schema_version"], 1)
+
+    def test_new_journal_refused_slice_is_failed_without_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmpdir = Path(td)
+            self._mk_sliced_waves(tmpdir)
+            self._snapshot(tmpdir, _CODEX_SNAPSHOT)
+            (tmpdir / "W2_PART1.md").unlink()
+            self._journal(tmpdir, {"schema_version": 1, "slices": {
+                "W1_PART1": self._entry([self._attempt()]),
+                "W2_PART1": self._entry([self._attempt(outcome="refused")]),
+            }})
+            self._run_cli(tmpdir)
+            report, payload = self._outputs(tmpdir)
+            self.assertIn("1 failed (W2_PART1)", report)
+            self.assertNotIn("fallback", report.lower())
+            slices = payload["run"]["slices"]
+            self.assertEqual([a["kind"] for a in slices["W2_PART1"]["attempts"]], ["primary"])
+            self.assertIs(slices["W1_PART1"]["fallback_used"], False)
+            self.assertIs(slices["W2_PART1"]["fallback_used"], False)
 
     def test_no_journal_keeps_config_effort_line_and_no_slices(self):
         with tempfile.TemporaryDirectory() as td:

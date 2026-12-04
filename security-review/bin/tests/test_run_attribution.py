@@ -24,11 +24,11 @@ def attempt(kind="primary", model="model-a", effort="high", outcome="ok", return
 
 
 def entry(tier="high", requested="model-a", known=True, custom=False, attempts=None, outcome=None,
-          adapter=False, fallback="fb-model"):
+          adapter=False):
     attempts = attempts if attempts is not None else [attempt()]
     return {
         "tier": tier, "requested_model": requested, "model_known": known,
-        "custom_template": custom, "custom_adapter": adapter, "fallback_model_configured": fallback, "pass": 1, "attempts": attempts,
+        "custom_template": custom, "custom_adapter": adapter, "pass": 1, "attempts": attempts,
         "outcome": outcome if outcome is not None else attempts[-1]["outcome"],
     }
 
@@ -79,7 +79,8 @@ class SummarizeTests(unittest.TestCase):
         self.assertEqual(s.category("W1_PART1"), "requested")
         self.assertEqual(s.efforts_passed(), ["high"])
 
-    def test_fallback_slice_is_listed_with_its_model(self):
+    def test_legacy_fallback_slice_is_listed_with_its_model(self):
+        # A 5.5.x journal: the removed fallback re-ran a refused slice.
         log = journal(
             W1_PART1=entry(attempts=[attempt(outcome="refused", returncode=1),
                                      attempt("fallback", "model-c", None, "ok")]),
@@ -112,22 +113,27 @@ class SummarizeTests(unittest.TestCase):
         legacy = journal(W1_PART1={k: v for k, v in entry().items() if k != "custom_adapter"})
         self.assertFalse(ra.summarize(legacy).slices["W1_PART1"]["custom_adapter"])
 
-    def test_configured_fallback_line(self):
-        def line(**slices):
-            ls = ra.render_lines(ra.summarize(journal(**slices)))
-            return [x for x in ls if "Fallback model configured" in x]
+    def test_new_journal_has_no_fallback_and_no_configured_line(self):
+        # A refused slice of a new run is one primary attempt and a gap.
+        s = ra.summarize(journal(W1_PART1=entry(attempts=[attempt(outcome="refused", returncode=1)]),
+                                 W1_PART2=entry()))
+        self.assertEqual(s.category("W1_PART1"), "failed")
+        self.assertFalse(s.slices["W1_PART1"]["fallback_used"])
+        self.assertFalse(s.slices["W1_PART2"]["fallback_used"])
+        lines = "\n".join(ra.render_lines(s))
+        self.assertIn("1 failed (W1_PART1)", lines)
+        self.assertNotIn("allback", lines)
 
-        self.assertEqual(line(W1_PART1=entry()), ["- Fallback model configured: fb-model"])
-        self.assertEqual(line(W1_PART1=entry(fallback=None)), ["- Fallback model configured: none"])
-        legacy = {k: v for k, v in entry().items() if k != "fallback_model_configured"}
-        self.assertEqual(line(W1_PART1=legacy), ["- Fallback model configured: unknown"])
-        mixed = line(W1_PART1=entry(), W1_PART2=entry(fallback=None))
-        self.assertEqual(len(mixed), 1)
-        self.assertIn("differs between slices", mixed[0])
-        s = ra.summarize(journal(W1_PART1=entry(fallback=None)))
-        self.assertIn("fallback_model_configured", s.slices["W1_PART1"])
-        self.assertIsNone(s.slices["W1_PART1"]["fallback_model_configured"])
-        self.assertNotIn("fallback_model_configured", ra.summarize(journal(W1_PART1=legacy)).slices["W1_PART1"])
+    def test_unreleased_configured_fallback_key_is_ignored(self):
+        with_key = {**entry(), "fallback_model_configured": "fb-model"}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / ra.DISPATCH_LOG_NAME).write_text(
+                json.dumps(journal(W1_PART1=with_key)), encoding="utf-8")
+            log = ra.load_dispatch_log(Path(td))
+        self.assertIsNotNone(log)
+        s = ra.summarize(log)
+        self.assertNotIn("fallback_model_configured", s.slices["W1_PART1"])
+        self.assertNotIn("allback", "\n".join(ra.render_lines(s)))
 
     def test_failed_slice_with_parsing_wave_file_is_recovered(self):
         log = journal(W1_PART1=entry(attempts=[attempt(outcome="crash", returncode=1)]),
@@ -153,7 +159,7 @@ class FinalAttemptTests(unittest.TestCase):
         self.assertIn("1 on requested model model-a", lines)
         self.assertIn("1 on requested model model-b", lines)
 
-    def test_fallback_under_override_is_fallback_not_unknown(self):
+    def test_legacy_fallback_under_override_is_fallback_not_unknown(self):
         log = journal(W6_PART1=entry(
             known=False, custom=True,
             attempts=[attempt(outcome="refused", returncode=1),
@@ -165,7 +171,7 @@ class FinalAttemptTests(unittest.TestCase):
         self.assertIn("saved by fallback model model-c (W6_PART1)", lines)
         self.assertNotIn("model unknown", lines)
 
-    def test_recovered_slice_shows_last_attempt_model(self):
+    def test_recovered_legacy_slice_shows_last_attempt_model(self):
         log = journal(W1_PART1=entry(attempts=[attempt(outcome="refused", returncode=1),
                                                attempt("fallback", "model-c", None, "crash", 1)]),
                       W1_PART2=entry(known=False, attempts=[attempt(outcome="crash", returncode=1)]))
@@ -229,7 +235,8 @@ class RunContextTests(unittest.TestCase):
         self.assertEqual(
             set(payload["run"]["slices"]["W1_PART1"]),
             {"tier", "requested_model", "model_known", "outcome", "fallback_used",
-             "custom_template", "custom_adapter", "fallback_model_configured", "attempts"})
+             "custom_template", "custom_adapter", "attempts"})
+        self.assertIs(payload["run"]["slices"]["W1_PART1"]["fallback_used"], False)
         self.assertEqual(payload["schema_version"], 1)
 
     def test_export_without_slices_has_no_slices_key(self):

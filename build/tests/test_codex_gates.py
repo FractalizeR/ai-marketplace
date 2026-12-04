@@ -14,8 +14,7 @@ import build as build_cli
 from bundle import codex_checklists, rewrite_checklist_for_codex
 from derive import ArtifactKind
 from gates import (check_codex_defensive_wording, check_codex_output, check_codex_dispatch_template,
-                   check_codex_fanout_section, check_codex_fallback_invocation,
-                   check_codex_worker_placeholders)
+                   check_codex_fanout_section, check_codex_worker_placeholders)
 from build import render_codex_artifact
 
 
@@ -182,92 +181,15 @@ class FanoutSectionGateTests(unittest.TestCase):
 
 
 class AdapterTemplateGateTests(unittest.TestCase):
-    GOOD_FALLBACK = (
-        'claude -p "read and follow {core_root}/agents/security.md then audit: '
-        'review_root={review_root} project_root={project_root} slice_id={slice_id} '
-        'slice_config={slice_config}" '
-        "--model {model} --safe-mode --restricted --strict-mcp-config --no-session-persistence "
-        "--tools Read,Grep,Glob,Write --permission-mode dontAsk "
-        "--allowedTools Read,Grep,Glob,Edit(/{review_root}/**) "
-        "--add-dir {project_root} --add-dir {review_root} --add-dir {core_root}"
-    )
+    def test_fallback_gate_is_gone(self):
+        import gates
+        self.assertFalse(hasattr(gates, "check_codex_fallback_invocation"))
 
-    def test_good_fallback_passes(self):
-        self.assertEqual(check_codex_fallback_invocation(self.GOOD_FALLBACK), [])
-
-    def test_real_adapter_fallback_passes(self):
+    def test_real_adapter_has_no_fallback_invocation(self):
         import json
         adapter = json.loads((_common.REPO_ROOT / "harness" / "codex" / "adapter.json")
                              .read_text(encoding="utf-8"))
-        self.assertEqual(check_codex_fallback_invocation(adapter["fallback_invocation"]), [])
-
-    def test_add_dir_set_is_constrained(self):
-        base = self.GOOD_FALLBACK
-        for bad in (base + " --add-dir /etc",
-                    base.replace(" --add-dir {core_root}", ""),
-                    base.replace("--add-dir {core_root}", "--add-dir /")):
-            self.assertTrue(any("--add-dir" in m for m in check_codex_fallback_invocation(bad)),
-                            bad)
-
-    def test_space_separated_tool_lists_are_parsed(self):
-        g = (self.GOOD_FALLBACK
-             .replace("--tools Read,Grep,Glob,Write", "--tools Read Grep Glob Write")
-             .replace("--allowedTools Read,Grep,Glob,", "--allowed-tools Read Grep Glob "))
-        self.assertEqual(check_codex_fallback_invocation(g), [])
-
-    def test_fallback_violations(self):
-        g = self.GOOD_FALLBACK
-        tools = "--tools Read,Grep,Glob,Write"
-        allowed = "--allowedTools Read,Grep,Glob,Edit(/{review_root}/**)"
-        for label, bad in (
-            ("no read-follow", g.replace("{core_root}/agents/security.md", "x")),
-            ("no model", g.replace("{model}", "m")),
-            ("no slice_id", g.replace("slice_id={slice_id}", "")),
-            ("no slice_config", g.replace("slice_config={slice_config}", "")),
-            ("no safe-mode", g.replace("--safe-mode ", "")),
-            ("no restricted", g.replace("--restricted ", "")),
-            ("no strict-mcp-config", g.replace("--strict-mcp-config ", "")),
-            ("no no-session-persistence", g.replace("--no-session-persistence ", "")),
-            ("effort args", g + " {effort_args}"),
-            ("unknown placeholder", g + " {nope}"),
-            ("unclosed quote", g + ' "x'),
-            ("no --tools", g.replace(tools + " ", "")),
-            ("--tools default", g.replace(tools, "--tools default")),
-            ("--tools with Bash", g.replace(tools, tools + ",Bash")),
-            ("--tools with Edit", g.replace(tools, tools + ",Edit")),
-            ("--tools with WebFetch", g.replace(tools, tools + ",WebFetch")),
-            ("--tools with WebSearch", g.replace(tools, tools + ",WebSearch")),
-            ("--tools with Agent", g.replace(tools, tools + ",Agent")),
-            ("--tools with Task", g.replace(tools, tools + ",Task")),
-            ("--tools missing Write", g.replace(tools, "--tools Read,Grep,Glob")),
-            ("second --tools", g + " --tools Bash"),
-            ("allowed bare Write", g.replace(allowed, allowed + ",Write")),
-            ("allowed bare Edit", g.replace(allowed, allowed + ",Edit")),
-            ("allowed Bash", g.replace(allowed, allowed + ",Bash(touch *)")),
-            ("allowed Edit elsewhere", g.replace("Edit(/{review_root}/**)",
-                                                  "Edit(/{core_root}/**)")),
-            ("no --allowedTools", g.replace(allowed + " ", "")),
-            ("no permission mode", g.replace("--permission-mode dontAsk ", "")),
-            ("permission mode acceptEdits", g.replace("dontAsk", "acceptEdits")),
-            ("permission mode bypass", g.replace("dontAsk", "bypassPermissions")),
-            ("second permission mode", g + " --permission-mode acceptEdits"),
-            ("dangerously skip", g + " --dangerously-skip-permissions"),
-            ("allow dangerously", g + " --allow-dangerously-skip-permissions"),
-            ("settings", g + " --settings {review_root}/s.json"),
-            ("mcp config", g + " --mcp-config m.json"),
-        ):
-            with self.subTest(label):
-                self.assertTrue(check_codex_fallback_invocation(bad), label)
-
-    def test_flags_inside_the_prompt_do_not_count(self):
-        g = self.GOOD_FALLBACK
-        moved = g.replace(" --safe-mode", "").replace(
-            "slice_config={slice_config}", "slice_config={slice_config} --safe-mode")
-        self.assertTrue(any("--safe-mode" in p for p in check_codex_fallback_invocation(moved)))
-        noisy = g.replace("slice_config={slice_config}",
-                          "slice_config={slice_config} never use Bash or "
-                          "--dangerously-skip-permissions or --permission-mode bypassPermissions")
-        self.assertEqual(check_codex_fallback_invocation(noisy), [])
+        self.assertNotIn("fallback_invocation", adapter)
 
     def test_worker_placeholders_subset(self):
         self.assertEqual(check_codex_worker_placeholders("a {model} {effort_args} {mode}"), [])

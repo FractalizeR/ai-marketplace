@@ -96,28 +96,17 @@ Both tiers are required. This writes `<review_root>/.model_map.json`, which late
 runs reuse; pass `--models` again to change it. With neither `--models` nor a saved
 map the resolver exits 2, and the audit stops before recon.
 
-Two optional fields live in the same map. `--effort <level>` (a lowercase token such
+One optional field lives in the same map. `--effort <level>` (a lowercase token such
 as `high`; `config` clears it) is passed to every worker and to recon as
 `-c model_reasoning_effort=<level>`; without it the effort comes from `config.toml`.
-`--fallback <model-id>` (`none` clears it) turns on the provider-refusal fallback.
-An absent flag keeps the saved value, `--models` changes only the tiers, and the two
-flags alone update just their own field of an existing map.
+An absent flag keeps the saved value, `--models` changes only the tiers, and
+`--effort` alone updates just its own field of an existing map.
 
 The worker command is not written by the skill: `dispatch.py` takes `worker_invocation`
-from the bundle's `adapter.json` and fills in the tier model and effort. The fallback is
-**opt-in**. When a worker's provider refuses a slice (reason `refused`) and a fallback
-model is set, the dispatcher re-runs that slice once with `fallback_invocation` through
-the Claude CLI, so it needs `claude` installed and signed in, and **the code of that
-slice leaves the primary provider for a second one**. The fallback worker runs with
-`--safe-mode --restricted --strict-mcp-config` (no CLAUDE.md, hooks, installed
-plugins, MCP servers or user/project settings) and only the `Read`, `Grep`, `Glob` and
-`Write` tools: no shell, code execution, web access or subagents. It reads within
-`project_root`, `review_root`, `core_root`, the directory the orchestrator was started
-in and the Claude CLI's own temp directory; in `dontAsk` permission mode it may write
-only under `review_root`, and any other write is denied. Unlike a Codex worker it has **no OS sandbox
-and no offline guarantee**: the isolation is the CLI's own tool and permission checks,
-and the Claude CLI keeps its usual network access to its provider. Every attempt is
-recorded in `<review_root>/dispatch_log.json`.
+from the bundle's `adapter.json` and fills in the tier model and effort. When a
+worker's provider declines a slice, the slice is reported as a `refused` coverage gap;
+nothing re-runs it on another model or provider. Every worker process is recorded in
+`<review_root>/dispatch_log.json`.
 
 ## 5. Run an audit
 
@@ -138,8 +127,8 @@ frsr project --models high=<id>,fast=<id> --go -- --no-console --quick
 ```
 
 Before running, `frsr` prints both tiers, the reasoning effort in effect (from
-`--effort` or the saved map, else `config.toml`) and the fallback model if one is set,
-and warns when the high tier differs from
+`--effort` or the saved map, else `config.toml`), and warns when the high tier
+differs from
 `model` there. It also records the high tier as the orchestrator model in the run
 snapshot (`## Run` in REPORT.md); an orchestrator started by hand runs on the
 session's model, which is recorded only if it states its exact id, else `unknown`.

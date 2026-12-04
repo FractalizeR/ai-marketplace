@@ -196,7 +196,7 @@ class CliTests(unittest.TestCase):
             rc, out, err = self._run(["--describe", "--review-root", d])
             self.assertEqual((rc, json.loads(out)), (0, {
                 "status": "usable", "high": "a", "fast": "b", "effort": None,
-                "fallback_model": None, "effective_effort_source": "config"}))
+                "effective_effort_source": "config"}))
             (Path(d) / ".model_map.json").write_text(
                 '{"high": "a", "fast": "b", "provenance": "cli"}')
             rc, out, err = self._run(["--describe", "--review-root", d])
@@ -220,7 +220,7 @@ class CliTests(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2)
 
 
-class EffortFallbackTests(unittest.TestCase):
+class EffortTests(unittest.TestCase):
     def _write(self, d, **fields):
         (Path(d) / ".model_map.json").write_text(json.dumps({"high": "a", "fast": "b", **fields}))
 
@@ -231,13 +231,12 @@ class EffortFallbackTests(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def test_defaults_and_roundtrip(self):
-        self.assertEqual(mr.TierMap("a", "b"), mr.TierMap("a", "b", None, None))
+        self.assertEqual(mr.TierMap("a", "b"), mr.TierMap("a", "b", None))
         with tempfile.TemporaryDirectory() as d:
-            tm = mr.TierMap("a", "b", effort="high", fallback_model="model-x")
+            tm = mr.TierMap("a", "b", effort="high")
             path = mr.persist(tm, Path(d))
             self.assertEqual(json.loads(path.read_text()),
-                             {"high": "a", "fast": "b", "effort": "high",
-                              "fallback_model": "model-x"})
+                             {"high": "a", "fast": "b", "effort": "high"})
             self.assertEqual(mr.load_persisted(Path(d)), tm)
 
     def test_unset_fields_are_not_written(self):
@@ -258,9 +257,7 @@ class EffortFallbackTests(unittest.TestCase):
                 self.assertEqual(mr.inspect_persisted(Path(d))[0], "ignored-pre-5.0")
 
     def test_invalid_saved_fields_make_the_map_invalid(self):
-        for fields in ({"effort": "High"}, {"effort": 3}, {"effort": ""},
-                       {"fallback_model": ""}, {"fallback_model": 7},
-                       {"fallback_model": "a b"}):
+        for fields in ({"effort": "High"}, {"effort": 3}, {"effort": ""}):
             with self.subTest(fields=fields), tempfile.TemporaryDirectory() as d:
                 self._write(d, **fields)
                 self.assertEqual(mr.inspect_persisted(Path(d)), ("invalid", None))
@@ -271,13 +268,6 @@ class EffortFallbackTests(unittest.TestCase):
         for bad in ("", "High", "x-high", "h1", "a b"):
             with self.subTest(bad=bad), self.assertRaises(ResolverError):
                 mr.parse_cli_effort(bad)
-
-    def test_parse_cli_fallback(self):
-        self.assertEqual(mr.parse_cli_fallback("model-x"), "model-x")
-        self.assertIsNone(mr.parse_cli_fallback("none"))
-        for bad in ("", "  ", "a b"):
-            with self.subTest(bad=bad), self.assertRaises(ResolverError):
-                mr.parse_cli_fallback(bad)
 
     def test_set_keep_clear_effort(self):
         with tempfile.TemporaryDirectory() as d:
@@ -294,21 +284,10 @@ class EffortFallbackTests(unittest.TestCase):
             self.assertEqual(mr.load_persisted(root), mr.TierMap("c", "d"))
             self.assertNotIn("effort", json.loads((root / ".model_map.json").read_text()))
 
-    def test_set_keep_clear_fallback(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            mr.resolve(review_root=root, models="high=a,fast=b", fallback="model-x")
-            mr.resolve(review_root=root, effort="high")  # other field keeps fallback
-            self.assertEqual(mr.load_persisted(root), mr.TierMap("a", "b", "high", "model-x"))
-            mr.resolve(review_root=root, models="high=c,fast=d")
-            self.assertEqual(mr.load_persisted(root).fallback_model, "model-x")
-            mr.resolve(review_root=root, fallback=None)
-            self.assertEqual(mr.load_persisted(root), mr.TierMap("c", "d", "high"))
-
     def test_update_only_without_saved_map_is_an_error_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / "r"
-            for kw in ({"effort": "high"}, {"fallback": "model-x"}, {"effort": None}):
+            for kw in ({"effort": "high"}, {"effort": None}):
                 with self.subTest(kw=kw), self.assertRaises(ResolverError) as cm:
                     mr.resolve(review_root=root, **kw)
                 self.assertIn("--models", str(cm.exception))
@@ -339,12 +318,8 @@ class EffortFallbackTests(unittest.TestCase):
             with self.subTest(v=v):
                 with self.assertRaises(ResolverError):
                     mr.parse_cli_models(f"high={v},fast=ok")
-                with self.assertRaises(ResolverError):
-                    mr.parse_cli_fallback(v)
                 with tempfile.TemporaryDirectory() as d:
                     self._write(d, high=v)
-                    self.assertEqual(mr.inspect_persisted(Path(d))[0], "invalid")
-                    self._write(d, fallback_model=v)
                     self.assertEqual(mr.inspect_persisted(Path(d))[0], "invalid")
 
     def test_models_replaces_a_pre_5_0_map_without_inheriting_fields(self):
@@ -357,15 +332,12 @@ class EffortFallbackTests(unittest.TestCase):
     def test_cli_set_keep_clear(self):
         with tempfile.TemporaryDirectory() as d:
             rc, out, _ = self._run(["--review-root", d, "--models", "high=a,fast=b",
-                                    "--effort", "high", "--fallback", "model-x"])
+                                    "--effort", "high"])
             self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(out), {"high": "a", "fast": "b", "effort": "high",
-                                               "fallback_model": "model-x"})
+            self.assertEqual(json.loads(out), {"high": "a", "fast": "b", "effort": "high"})
             rc, out, _ = self._run(["--review-root", d])
             self.assertEqual(json.loads(out)["effort"], "high")
             rc, out, _ = self._run(["--review-root", d, "--effort", "config"])
-            self.assertEqual(json.loads(out), {"high": "a", "fast": "b", "fallback_model": "model-x"})
-            rc, out, _ = self._run(["--review-root", d, "--fallback", "none"])
             self.assertEqual(json.loads(out), {"high": "a", "fast": "b"})
 
     def test_cli_update_only_without_map_exits_2(self):
@@ -377,8 +349,7 @@ class EffortFallbackTests(unittest.TestCase):
 
     def test_cli_rejects_bad_values_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:
-            for extra in (["--effort", "High"], ["--effort", ""], ["--fallback", ""],
-                          ["--fallback", "a b"]):
+            for extra in (["--effort", "High"], ["--effort", ""]):
                 with self.subTest(extra=extra):
                     rc, _, err = self._run(["--review-root", d, "--models", "high=a,fast=b", *extra])
                     self.assertEqual(rc, 2)
@@ -387,13 +358,12 @@ class EffortFallbackTests(unittest.TestCase):
 
     def test_check_applies_flags_over_saved_map_without_writing(self):
         with tempfile.TemporaryDirectory() as d:
-            self._write(d, effort="low", fallback_model="model-x")
+            self._write(d, effort="low")
             before = (Path(d) / ".model_map.json").read_text()
             rc, out, _ = self._run(["--check", "--review-root", d, "--effort", "high"])
             self.assertEqual((rc, json.loads(out)), (0, {
-                "high": "a", "fast": "b", "effort": "high", "fallback_model": "model-x"}))
-            rc, out, _ = self._run(["--check", "--review-root", d, "--models", "high=c,fast=d",
-                                    "--fallback", "none"])
+                "high": "a", "fast": "b", "effort": "high"}))
+            rc, out, _ = self._run(["--check", "--review-root", d, "--models", "high=c,fast=d"])
             self.assertEqual(json.loads(out), {"high": "c", "fast": "d", "effort": "low"})
             self.assertEqual((Path(d) / ".model_map.json").read_text(), before)
 
@@ -406,19 +376,96 @@ class EffortFallbackTests(unittest.TestCase):
             mr.main(["--check", "--effort", "high"])
         self.assertEqual(cm.exception.code, 2)
 
-    def test_describe_reports_effort_fallback_and_source(self):
+    def test_describe_reports_effort_and_source(self):
         with tempfile.TemporaryDirectory() as d:
-            self._write(d, effort="high", fallback_model="model-x")
+            self._write(d, effort="high")
             rc, out, _ = self._run(["--describe", "--review-root", d])
             self.assertEqual((rc, json.loads(out)), (0, {
                 "status": "usable", "high": "a", "fast": "b", "effort": "high",
-                "fallback_model": "model-x", "effective_effort_source": "map"}))
+                "effective_effort_source": "map"}))
 
     def test_describe_invalid_saved_field(self):
         with tempfile.TemporaryDirectory() as d:
             self._write(d, effort="HIGH")
             rc, out, _ = self._run(["--describe", "--review-root", d])
             self.assertEqual(json.loads(out), {"status": "invalid"})
+
+
+
+class RemovedFallbackTests(unittest.TestCase):
+    """The provider-refusal fallback was removed in 5.6.0."""
+
+    def _write(self, d, **fields):
+        (Path(d) / ".model_map.json").write_text(json.dumps({"high": "a", "fast": "b", **fields}))
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = mr.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_old_map_with_any_fallback_model_is_usable(self):
+        for value in ("model-x", "", 7, "a b", None):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as d:
+                self._write(d, effort="high", fallback_model=value)
+                self.assertEqual(mr.inspect_persisted(Path(d)),
+                                 ("usable", mr.TierMap("a", "b", "high")))
+
+    def test_load_names_the_dead_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, fallback_model="model-x")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(mr.load_persisted(Path(d)), mr.TierMap("a", "b"))
+            msg = err.getvalue()
+            self.assertIn("fallback_model", msg)
+            self.assertIn("removed in 5.6.0", msg)
+            self.assertIn("frsr --models", msg)
+
+    def test_map_without_the_key_is_silent(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                mr.load_persisted(Path(d))
+            self.assertEqual(err.getvalue(), "")
+
+    def test_describe_and_check_warn_and_omit_the_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, fallback_model="model-x")
+            rc, out, err = self._run(["--describe", "--review-root", d])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("fallback_model", json.loads(out))
+            self.assertIn("removed in 5.6.0", err)
+            rc, out, err = self._run(["--check", "--review-root", d, "--effort", "high"])
+            self.assertEqual((rc, json.loads(out)), (0, {"high": "a", "fast": "b", "effort": "high"}))
+            self.assertIn("removed in 5.6.0", err)
+
+    def test_next_models_write_drops_the_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, fallback_model="model-x")
+            rc, _, err = self._run(["--review-root", d, "--models", "high=c,fast=d"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads((Path(d) / ".model_map.json").read_text()),
+                             {"high": "c", "fast": "d"})
+
+    def test_fallback_flag_is_a_removed_error_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            for argv in (["--review-root", d, "--models", "high=a,fast=b", "--fallback", "m"],
+                         ["--review-root", d, "--fallback", "none"],
+                         ["--review-root", d, "--fallback"],
+                         ["--check", "--models", "high=a,fast=b", "--fallback=m"]):
+                with self.subTest(argv=argv):
+                    rc, out, err = self._run(argv)
+                    self.assertEqual(rc, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn("--fallback was removed in 5.6.0", err)
+            self.assertFalse((Path(d) / ".model_map.json").exists())
+
+    def test_api_has_no_fallback(self):
+        self.assertFalse(hasattr(mr, "parse_cli_fallback"))
+        self.assertNotIn("fallback_model", mr.TierMap.__dataclass_fields__)
 
 
 if __name__ == "__main__":

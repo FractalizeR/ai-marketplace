@@ -20,9 +20,10 @@ CLI:
     `adapter.json`); `--worker-cmd-template` overrides it. There is no per-worker timeout
     flag: a safety ceiling (WORKER_SAFETY_CEILING_S) only guards against a hung process.
     The tier map is read only from `<review_root>/.model_map.json` (written by
-    `frsr --models/--effort/--fallback`); there is no flag to point at another one.
-    A model map carrying `fallback_model` re-runs a slice refused by the provider once with
-    the adapter's `fallback_invocation`. `dispatch_log.json` records every attempt.
+    `frsr --models/--effort`); there is no flag to point at another one.
+    A slice the provider refuses is a `refused` gap: it is never re-run, on this or on
+    another model. An adapter carrying `fallback_invocation` (removed in 5.6.0) is
+    refused. `dispatch_log.json` records the attempt of every slice.
     `--pass N` (1|2) dispatches only the slices whose `pass` field equals N (absent = 1);
     without it the whole plan runs. dispatch_gaps.json keeps entries of slices of the
     full plan outside the current pass.
@@ -74,6 +75,9 @@ WORKER_SAFETY_CEILING_S = 10800
 _POST_KILL_DRAIN_S = 5
 
 DEFAULT_ADAPTER_PATH = Path(__file__).resolve().parents[3] / "adapter.json"
+
+# Adapter key of the provider-refusal fallback removed in 5.6.0.
+REMOVED_ADAPTER_KEY = "fallback_invocation"
 
 # Public provider text for a safety-filter refusal.
 PROVIDER_REFUSAL_MARKERS = ("flagged for possible cybersecurity risk",)
@@ -322,7 +326,6 @@ def build_dispatch_log_entry(slice: Mapping, tier: str, tier_map: TierMap,
         "model_known": bool(template) and "{model}" in template,
         "custom_template": bool(custom_template),
         "custom_adapter": bool(custom_adapter),
-        "fallback_model_configured": tier_map.fallback_model or None,
         "pass": slice.get("pass", 1),
         "attempts": list(attempts),
         "outcome": attempts[-1]["outcome"] if attempts else None,
@@ -434,10 +437,7 @@ def dispatch_waves(
     timeout=None,
     gaps_path: Path | None = None,
     plan_ids: set | None = None,
-    fallback_builder: WaveCommandBuilder | None = None,
-    fallback_model: str | None = None,
     template: str | None = None,
-    fallback_template: str | None = None,
     custom_template: bool = False,
     custom_adapter: bool = False,
     log_path: Path | None = None,
@@ -447,11 +447,11 @@ def dispatch_waves(
     `plan` is what runs now (one pass); `plan_ids` are the slice ids of the full plan
     (default: the ids in `plan`), used to carry over gap entries of other passes.
 
-    A slice refused by the provider is re-run once with `fallback_builder` and
-    `fallback_model` (same pool thread). `template` / `fallback_template` are the
-    command templates behind the builders: they feed the journal and decide whether
-    dispatch itself writes the result stdout to the capture file (a template without
-    `{capture}` cannot write it). With `template=None` the builder owns the capture."""
+    One attempt per slice: a slice refused by the provider is a `refused` gap and is
+    not re-run. `template` is the command template behind the builder: it feeds the
+    journal and decides whether dispatch itself writes the result stdout to the
+    capture file (a template without `{capture}` cannot write it). With
+    `template=None` the builder owns the capture."""
     waves_dir = roots.review_root / "waves"
     waves_dir.mkdir(parents=True, exist_ok=True)
     if roots.capture_dir is not None:
@@ -469,10 +469,7 @@ def dispatch_waves(
         model_id = getattr(tier_map, tier)
         cap = capture_path(roots, slice_id)
         argv = list(command_builder(slice, model_id, roots, cap))
-        fb_argv = None
-        if fallback_builder is not None and fallback_model:
-            fb_argv = list(fallback_builder(slice, fallback_model, roots, cap))
-        tasks.append((idx, slice, tier, argv, fb_argv))
+        tasks.append((idx, slice, tier, argv))
 
     # AD-2A8 freshness: establish a clean slate for the PLANNED slices.
     for slice in plan:
@@ -513,9 +510,9 @@ def dispatch_waves(
         reason = _classify_reason(result, False, refused=(verdict == "refused"))
         return False, reason, verdict == "unconfirmed"
 
-    def _attempt_record(kind, model, effort, result, present, reason, unconfirmed):
+    def _attempt_record(model, effort, result, present, reason, unconfirmed):
         rec = {
-            "kind": kind,
+            "kind": "primary",
             "model": model,
             "effort": effort,
             "returncode": result.returncode,
@@ -526,20 +523,13 @@ def dispatch_waves(
         return rec
 
     def _run_one(task):
-        idx, slice, tier, argv, fb_argv = task
+        idx, slice, tier, argv = task
         slice_id = slice["slice_id"]
         cap = capture_path(roots, slice_id)
         result = _invoke(argv, template, cap)
         present, reason, unconfirmed = _judge(result, slice_id)
-        attempts = [_attempt_record("primary", getattr(tier_map, tier), primary_effort,
+        attempts = [_attempt_record(getattr(tier_map, tier), primary_effort,
                                     result, present, reason, unconfirmed)]
-        if reason == "refused" and fb_argv is not None:
-            if cap is not None and cap.exists():
-                cap.unlink()
-            result = _invoke(fb_argv, fallback_template, cap)
-            present, reason, unconfirmed = _judge(result, slice_id)
-            attempts.append(_attempt_record("fallback", fallback_model, None,
-                                            result, present, reason, unconfirmed))
         return idx, slice, tier, result, present, reason, attempts
 
     outcomes: dict = {}
@@ -550,7 +540,7 @@ def dispatch_waves(
     results: list[WaveResult] = []
     gaps: list[WaveResult] = []
     log_entries: dict = {}
-    for idx, slice, tier, _argv, _fb in tasks:
+    for idx, slice, tier, _argv in tasks:
         _, _, _, result, output_present, gap_reason, attempts = outcomes[idx]
         slice_id = slice["slice_id"]
         wr = WaveResult(
@@ -712,7 +702,7 @@ def validate_wave_template(template: str, label: str) -> None:
 
 
 def load_adapter(path: Path) -> dict:
-    """Read adapter.json and validate the wave templates it carries."""
+    """Read adapter.json and validate the wave template it carries."""
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except OSError as exc:
@@ -721,11 +711,15 @@ def load_adapter(path: Path) -> dict:
         raise AdapterConfigError(f"adapter {path} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise AdapterConfigError(f"adapter {path} is not a JSON object")
-    for key in ("worker_invocation", "fallback_invocation"):
-        if key in data:
-            if not isinstance(data[key], str) or not data[key].strip():
-                raise AdapterConfigError(f"adapter {path}: {key} must be a non-empty string")
-            validate_wave_template(data[key], f"adapter {key}")
+    if REMOVED_ADAPTER_KEY in data:
+        raise AdapterConfigError(
+            f"adapter {path}: {REMOVED_ADAPTER_KEY} was removed in 5.6.0 (a slice the "
+            f"provider refuses stays a `refused` gap); delete the key")
+    key = "worker_invocation"
+    if key in data:
+        if not isinstance(data[key], str) or not data[key].strip():
+            raise AdapterConfigError(f"adapter {path}: {key} must be a non-empty string")
+        validate_wave_template(data[key], f"adapter {key}")
     return data
 
 
@@ -772,7 +766,8 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     args = parser.parse_args(argv)
 
     run = runner if runner is not None else default_runner
-    # Absolute roots: the fallback's write permission rule is an absolute-path pattern.
+    # Absolute roots: the worker runs with its cwd at the project root (`-C`), where a
+    # relative review or core root would point somewhere else.
     def _abs(p):
         return Path(os.path.abspath(p)) if p is not None else None
 
@@ -838,32 +833,22 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
 
     # Templates are resolved and validated before dispatch_waves deletes any file.
     template = args.worker_cmd_template
-    fallback_template = None
     try:
-        adapter = None
-        if template is None or tier_map.fallback_model:
+        if template is None:
             adapter_path = args.adapter or DEFAULT_ADAPTER_PATH
             adapter = load_adapter(adapter_path)
             custom_adapter = adapter_path.resolve() != DEFAULT_ADAPTER_PATH.resolve()
-        if template is None:
             template = adapter.get("worker_invocation")
             if not template:
                 raise AdapterConfigError("adapter has no worker_invocation; "
                                          "pass --worker-cmd-template")
         else:
             validate_wave_template(template, "--worker-cmd-template")
-        if tier_map.fallback_model:
-            fallback_template = adapter.get("fallback_invocation")
-            if not fallback_template:
-                raise AdapterConfigError("model map sets fallback_model but the adapter has "
-                                         "no fallback_invocation")
     except AdapterConfigError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
     builder = make_wave_command_builder(template, tier_map.effort)
-    fallback_builder = (make_wave_command_builder(fallback_template)
-                        if fallback_template else None)
     try:
         report = dispatch_waves(
             plan,
@@ -875,10 +860,7 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
             strict=not args.allow_gaps,
             timeout=WORKER_SAFETY_CEILING_S,
             plan_ids=full_ids,
-            fallback_builder=fallback_builder,
-            fallback_model=tier_map.fallback_model,
             template=template,
-            fallback_template=fallback_template,
             custom_template=args.worker_cmd_template is not None,
             custom_adapter=custom_adapter,
         )

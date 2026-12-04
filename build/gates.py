@@ -22,7 +22,6 @@ gate); a cheap template↔dispatcher structural assertion lives in
 from __future__ import annotations
 
 import re
-import shlex
 import sys
 from pathlib import Path
 
@@ -218,90 +217,3 @@ def _unknown_placeholders(template: str, label: str) -> list[str]:
 def check_codex_worker_placeholders(template: str) -> list[str]:
     """Placeholders of ``worker_invocation`` must be known to dispatch.py."""
     return _unknown_placeholders(template, "worker_invocation")
-
-
-# The fallback Claude CLI has no OS sandbox, so its isolation is these flags.
-FALLBACK_REQUIRED_FLAGS = ("--safe-mode", "--restricted", "--strict-mcp-config",
-                           "--no-session-persistence")
-FALLBACK_TOOLS = frozenset({"Read", "Grep", "Glob", "Write"})
-# `--tools` only sets what exists; without `dontAsk` + a path-scoped allow rule a Write
-# anywhere in the working directories (core_root included) is approved.
-FALLBACK_ALLOWED_TOOLS = frozenset({"Read", "Grep", "Glob", "Edit(/{review_root}/**)"})
-FALLBACK_PERMISSION_MODE = "dontAsk"
-FALLBACK_ADD_DIRS = frozenset({"{project_root}", "{review_root}", "{core_root}"})
-_FALLBACK_FORBIDDEN_FLAGS = ("--settings", "--setting-sources", "--mcp-config", "--plugin-dir",
-                             "--plugin-url", "--agents", "--agent", "--permission-prompt-tool")
-_FALLBACK_FORBIDDEN_TOOLS = ("Bash", "Edit", "MultiEdit", "NotebookEdit", "PowerShell",
-                             "WebFetch", "WebSearch", "Agent", "Task", "Skill")
-_TOOL_LIST_FLAGS = ("--tools", "--allowedTools", "--allowed-tools")
-
-
-def _flag_values(tokens: list[str], flags: tuple) -> list[list[str]]:
-    """Values of each occurrence of a (variadic) flag: the following tokens up to the
-    next option, split on commas. `--flag=value` counts too."""
-    out: list[list[str]] = []
-    for i, tok in enumerate(tokens):
-        name, eq, inline = tok.partition("=")
-        if name not in flags:
-            continue
-        raw = [inline] if eq else []
-        if not eq:
-            for nxt in tokens[i + 1:]:
-                if nxt.startswith("-"):
-                    break
-                raw.append(nxt)
-        out.append([v.strip() for r in raw for v in r.split(",") if v.strip()])
-    return out
-
-
-def check_codex_fallback_invocation(template: str) -> list[str]:
-    """Structural assertion for the optional second-provider fallback command, on its
-    shell tokens (a flag spelled inside the prompt does not count): safe/restricted
-    mode, exactly the Read/Grep/Glob/Write tools, writes approved only under
-    ``{review_root}`` in ``dontAsk`` mode, the same read-follow prompt, and no
-    Codex-only effort args."""
-    out = _unknown_placeholders(template, "fallback_invocation")
-    try:
-        tokens = shlex.split(template)
-    except ValueError as exc:
-        return out + [f"fallback_invocation cannot be split into arguments: {exc}"]
-    if not _CODEX_AGENT_READFOLLOW_RE.search(template):
-        out.append("fallback template has no read-follow ref to `agents/security.md`")
-    for field in ("model", "review_root", "project_root", "slice_id", "slice_config"):
-        if "{" + field + "}" not in template:
-            out.append(f"fallback template does not use `{{{field}}}`")
-    if "{effort_args}" in template:
-        out.append("fallback template must not use `{effort_args}` (Codex-only flags)")
-    for flag in FALLBACK_REQUIRED_FLAGS:
-        if flag not in tokens:
-            out.append(f"fallback template lacks `{flag}`")
-    for tok in tokens:
-        name = tok.partition("=")[0]
-        if name.startswith(("--dangerously", "--allow-dangerously")):
-            out.append(f"fallback template must not pass `{name}`")
-        if name in _FALLBACK_FORBIDDEN_FLAGS:
-            out.append(f"fallback template must not pass `{name}`")
-    for flag in _TOOL_LIST_FLAGS:
-        for values in _flag_values(tokens, (flag,)):
-            for v in values:
-                scoped_write = flag != "--tools" and v in FALLBACK_ALLOWED_TOOLS
-                if v == "default" or (v.split("(")[0] in _FALLBACK_FORBIDDEN_TOOLS
-                                      and not scoped_write):
-                    out.append(f"fallback `{flag}` must not grant `{v}`")
-    tools = _flag_values(tokens, ("--tools",))
-    if len(tools) != 1 or set(tools[0]) != FALLBACK_TOOLS:
-        out.append(f"fallback template must pass exactly one `--tools` "
-                   f"{','.join(sorted(FALLBACK_TOOLS))}")
-    allowed = _flag_values(tokens, ("--allowedTools", "--allowed-tools"))
-    if len(allowed) != 1 or set(allowed[0]) != FALLBACK_ALLOWED_TOOLS:
-        out.append(f"fallback template must pass exactly one `--allowedTools` "
-                   f"{','.join(sorted(FALLBACK_ALLOWED_TOOLS))}")
-    add_dirs = {v for values in _flag_values(tokens, ("--add-dir",)) for v in values}
-    if add_dirs != FALLBACK_ADD_DIRS:
-        out.append(f"fallback template must pass `--add-dir` for exactly "
-                   f"{', '.join(sorted(FALLBACK_ADD_DIRS))}")
-    modes = _flag_values(tokens, ("--permission-mode",))
-    if modes != [[FALLBACK_PERMISSION_MODE]]:
-        out.append(f"fallback template must pass exactly `--permission-mode "
-                   f"{FALLBACK_PERMISSION_MODE}`")
-    return out

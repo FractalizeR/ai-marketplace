@@ -2,9 +2,14 @@
 
 `dispatch_log.json` (written by `shared/dispatch.py`, a file contract, no
 import) records every worker process: requested model, whether the command
-template passed a model at all, the effort passed, and the fallback attempt.
-This module loads it and summarises it for the `## Run` block and the
-`run.slices` key of findings.json. The run snapshot (`RunInfo`) is not touched:
+template passed a model at all and the effort passed. This module loads it and
+summarises it for the `## Run` block and the `run.slices` key of findings.json.
+
+Journals of 5.5.x runs may also hold a `kind: fallback` attempt (the
+provider-refusal fallback, removed in 5.6.0); they are still read and shown, so
+a re-run of dedupe over an old review root keeps its attribution. New journals
+hold only `primary` attempts, and `fallback_used` (a released findings.json key)
+is then false. The run snapshot (`RunInfo`) is not touched:
 the two travel together as a `RunContext`.
 
 The journal is read only for a Codex run; dedupe decides that, this module has
@@ -144,8 +149,7 @@ def _valid_entry(entry) -> bool:
         return False
     if not isinstance(entry.get("tier"), str) or not isinstance(entry.get("attempts"), list):
         return False
-    if not (_opt_str(entry.get("requested_model")) and _opt_str(entry.get("outcome"))
-            and _opt_str(entry.get("fallback_model_configured"))):
+    if not (_opt_str(entry.get("requested_model")) and _opt_str(entry.get("outcome"))):
         return False
     return all(_valid_attempt(a) for a in entry["attempts"])
 
@@ -195,8 +199,6 @@ def summarize(log: dict, parsed_slice_ids: set[str] | frozenset = frozenset()) -
             "custom_adapter": bool(e.get("custom_adapter")),
             "attempts": attempts,
         }
-        if "fallback_model_configured" in e:
-            out[sid]["fallback_model_configured"] = e["fallback_model_configured"] or None
     return RunSlicesSummary(slices=out)
 
 
@@ -227,24 +229,5 @@ def render_lines(summary: RunSlicesSummary) -> list[str]:
         if adapter_ids:
             parts.append(f"{len(adapter_ids)} via a non-default adapter ({', '.join(adapter_ids)})")
         lines.append(f"- Executed, {tier} tier: " + "; ".join(parts))
-    fb = _fallback_configured_line(summary)
-    if fb:
-        lines.append(fb)
     return lines
 
-
-def _fallback_configured_line(summary: RunSlicesSummary) -> str | None:
-    """The tier map's fallback at dispatch time. A journal written before the key
-    existed is `unknown`, not `none`; entries that disagree are listed per value."""
-    groups: dict = {}
-    for sid in sorted(summary.slices):
-        s = summary.slices[sid]
-        label = "unknown" if "fallback_model_configured" not in s else (
-            s["fallback_model_configured"] or "none")
-        groups.setdefault(label, []).append(sid)
-    if not groups:
-        return None
-    if len(groups) == 1:
-        return f"- Fallback model configured: {next(iter(groups))}"
-    parts = ", ".join(f"{label} ({len(ids)} slices)" for label, ids in sorted(groups.items()))
-    return f"- Fallback model configured: differs between slices: {parts}"

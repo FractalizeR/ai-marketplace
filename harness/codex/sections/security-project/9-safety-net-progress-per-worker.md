@@ -14,7 +14,7 @@ Read the dispatcher's JSON result (`{all_present, results, gaps:[slice_id...]}`)
 - `⚠ <slice_id>: worker wrote no file, recovered from captured stdout` — safety net fired
 - `✗ <slice_id>: coverage gap (<timeout|refused|crash|missing_write>)` — unrecoverable, recorded in dispatch_gaps.json
 
-A slice the dispatcher saved with its configured fallback worker is an ordinary success (wave file present, item 1) — print it as `✓`; `dispatch_log.json` records the fallback if you want to mention it. `refused` means the provider declined the slice and no fallback saved it (none configured, or it failed too). We do not retry workers. Continue with the remaining slices.
+`refused` means the provider declined the slice: it stays a coverage gap. Do not re-run it on another model or provider and do not rewrite its prompt; we do not retry workers. Continue with the remaining slices.
 
 Finish items 1–3 for every pass-1 slice before launching pass 2 (step 8's barrier): a pass-1 finding recovered only after pass 2 started is invisible to the `WSWEEP_` workers.
 
