@@ -147,9 +147,9 @@ its `plugin.json` never touches the committed authored source (`harness/codex/pl
 stays a clean semver — the next `--mode=write` regenerates the dist copy):
 
 ```bash
-# bump the cachebuster on the SAME path you registered in step 2
-python3 ~/.codex/skills/.system/plugin-creator/scripts/update_plugin_cachebuster.py \
-  /abs/path/to/dist/codex/plugins/fr-security-review
+# bump the cachebuster (version -> <semver>+codex.<UTC timestamp>) on the SAME path
+# you registered in step 2; `make install-codex` does this on every re-run
+python3 scripts/codex_cachebuster.py /abs/path/to/dist/codex/plugins/fr-security-review
 codex plugin add fr-security-review@fractalizer-marketplace
 ```
 
