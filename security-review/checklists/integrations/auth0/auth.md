@@ -2,7 +2,7 @@
 
 > This checklist extends `core/auth.md` for projects that use Auth0 for authentication. On instruction conflict, this file takes precedence as the more specific layer. The worker loads both files at once.
 
-**These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink + concrete exploit path) — reporting is **mandatory**, even if it does not fall under any item below. The checklist is a search-priority pointer, not a filter.
+**These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink, and the control that is missing or broken) — reporting is **mandatory**, even if it does not fall under any item below. The checklist is a search-priority pointer, not a filter.
 
 > **Layering note**: Auth0 issues OIDC-compliant JWTs. The worker also loads `integrations/jwt-generic/auth.md` and `integrations/oauth-oidc/auth.md` for the underlying mechanics (algorithm confusion, `state`, PKCE, …). This file documents the **Auth0-specific** patterns on top of those.
 
