@@ -6,23 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [5.6.0] — 2026-12-04
 
-The worker prompt asks for the fact of a vulnerability and how it is reached, not for a way to exploit it, and the Codex orchestrator can no longer swap the model map the operator chose.
+Worker prompt wording is now chosen per provider, the provider-refusal fallback is gone, and the Codex orchestrator can no longer swap the model map the operator chose.
 
 ### Changed
 
-- **Defensive framing of the worker prompt.** A finding is established by the traced data path (source → transformations → sink) and the control that is missing or broken; workers no longer write exploit code, payloads or step-by-step attack instructions. The methodology line in every checklist follows. Some orchestrator models declined to dispatch workers whose prompt demanded a concrete exploit path; with this framing they dispatch.
-- **`Exploitation scenario` becomes `Trigger condition`** — who reaches the code with what kind of input or action, in plain words. Dedupe reads either key into the same internal field; earlier wave files keep their old label in REPORT.md, which replays the worker's text.
-- **The Codex dispatcher reads the tier map only from `<review_root>/.model_map.json`.** An orchestrator could pass a copy without the operator's fallback model and silently disable it.
-- **fr-audit-triage 0.6.1:** the unit template's `Exploitation / Impact` heading becomes `Impact — trigger condition(s) + consequences`.
+- **Defensive wording for the Codex worker only.** The Codex worker is told that a finding is established by the traced data path (source → transformations → sink) and the control that is missing or broken, and not to write exploit code, payloads or step-by-step attack instructions; its finding field is `Trigger condition` (who reaches the code with what kind of input or action) instead of `Exploitation scenario`. Some Codex orchestrator models declined to dispatch workers whose prompt demanded a concrete exploit path. The wording lives in section templates of the `security` agent (`harness/codex/sections/security/`), and the bundle rewrites the checklists' methodology line the same way; a build gate keeps the exploit-demanding phrases out of every rendered Codex artifact. The Claude worker prompt and the checklists in the repository are unchanged. Dedupe reads either field name.
+- **The Codex dispatcher reads the tier map only from `<review_root>/.model_map.json`.** An orchestrator had passed a copy of the map with a field removed.
 
 ### Added
 
 - **`custom_adapter` in `dispatch_log.json`** (and `run.slices`, `## Run`): set when an adapter other than the bundle's own was actually loaded for the run.
-- **`fallback_model_configured` in `dispatch_log.json`** (and `run.slices`): the fallback model of the tier map at dispatch time (`null` for none). `## Run` shows it as `Fallback model configured` and flags slices that disagree; a journal from before this key reads as unknown.
 
 ### Removed
 
-- **`dispatch.py --model-map`.** The step 8 gate also forbids `--adapter` and `model_resolver` in the fan-out template. `dispatch.py` no longer accepts abbreviated options (`--adapt`, `--worker-cmd`).
+- **The provider-refusal fallback** (`frsr --fallback`, `model_resolver.py --fallback`, the tier map's `fallback_model`, the adapter's `fallback_invocation`). A slice the primary provider refuses stays a `refused` coverage gap in the report; it is not re-run on another provider. `--fallback` now exits with an error; a saved map that still carries `fallback_model` stays usable, the key is ignored with a note and dropped on the next `frsr --models`; an adapter carrying `fallback_invocation` fails the build and the dispatcher. Journals of earlier runs that contain fallback attempts still render, and `run.slices` keeps `fallback_used` (`false` for new runs).
+- **`dispatch.py --model-map`.** The step 8 gate also forbids `--adapter` and `model_resolver` in the fan-out template, and `dispatch.py` no longer accepts abbreviated options.
 
 ### Fixed
 
