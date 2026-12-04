@@ -4,7 +4,24 @@ All notable changes to this plugin will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [5.5.1] — 2026-12-04
+## [5.6.0] — 2026-12-04
+
+The worker prompt asks for the fact of a vulnerability and how it is reached, not for a way to exploit it, and the Codex orchestrator can no longer swap the model map the operator chose.
+
+### Changed
+
+- **Defensive framing of the worker prompt.** A finding is established by the traced data path (source → transformations → sink) and the control that is missing or broken; workers no longer write exploit code, payloads or step-by-step attack instructions. The methodology line in every checklist follows. Some orchestrator models declined to dispatch workers whose prompt demanded a concrete exploit path; with this framing they dispatch.
+- **`Exploitation scenario` becomes `Trigger condition`** — who reaches the code with what kind of input or action, in plain words. Dedupe parses both keys, so re-running it over earlier wave files keeps working; those findings keep their old field label in REPORT.md, which replays the worker's text.
+- **The Codex dispatcher reads the tier map only from `<review_root>/.model_map.json`.** An orchestrator could pass a copy without the operator's fallback model and silently disable it.
+- **fr-audit-triage 0.6.1:** the unit template's `Exploitation / Impact` heading becomes `Impact — trigger condition(s) + consequences`.
+
+### Added
+
+- **`custom_adapter` in `dispatch_log.json`** (and `run.slices`, `## Run`): set when a slice ran with an adapter other than the bundle's own.
+
+### Removed
+
+- **`dispatch.py --model-map`.** The step 8 gate also forbids `--adapter` in the fan-out template.
 
 ### Fixed
 
