@@ -20,7 +20,7 @@
 * **Description**: The controller takes the `order_by` string from user-controlled `Request::input()` and embeds it into SQL via `whereRaw` without bind parameters and without a column-name whitelist. Eloquent does not sanitize the raw fragment.
 * **Data path**: `Request::input('order_by')` (entry: routes/web.php:18 → PostController::index args) → `$orderBy` (PostController.php:40) → `Post::query()->whereRaw("ORDER BY $orderBy")` (sink: PostController.php:42)
 * **Trigger condition**: any caller of the public `GET /posts` endpoint, without authentication, controls `order_by`, and its value reaches the raw SQL fragment unchanged.
-* **Impact**: the query can be altered to read data beyond the intended result, including credential columns; data can be modified if the application's DB user has write privileges.
+* **Impact**: the query can be altered to read the whole database, including password hashes and session tokens; data can be modified or deleted if the application's DB user has write privileges.
 * **Recommendation**: replace `whereRaw("ORDER BY $orderBy")` with `->orderBy($column, $direction)` with a whitelist of allowed columns (`in_array($orderBy, ['id', 'created_at'], true)`); or `whereRaw("ORDER BY ?", [$orderBy])` does not help either — bind does not work for identifiers, only whitelist.
 * **Discovered via**: checklist:checklists/stacks/laravel/data-access.md
 ```
