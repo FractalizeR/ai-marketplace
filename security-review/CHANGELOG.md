@@ -4,6 +4,12 @@ All notable changes to this plugin will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.5.1] — 2026-12-04
+
+### Fixed
+
+- **Codex recon no longer fails on a fresh review root.** The recon command writes its `codex exec -o` capture under `<review_root>/captures/`, which only the wave fan-out used to create; on a review root without that directory `codex exec` exited 1 at once and recon produced no CONTEXT.md. The role dispatcher now creates the capture directory before the run.
+
 ## [5.5.0] — 2026-12-03
 
 Codex fan-out hardening: the orchestrator model no longer shapes the worker command, reasoning effort travels with the tier map, and a provider refusal on a slice can be retried with a fallback model instead of becoming a coverage gap.
