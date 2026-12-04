@@ -172,14 +172,15 @@ def _fenced_blocks(text: str) -> list[str]:
 
 
 _DISPATCH_PASS_RE = re.compile(r"dispatch\.py\b[^`]*?--pass\b", re.DOTALL)
-_FANOUT_FORBIDDEN = ("--worker-cmd-template", "--timeout", "codex exec")
+_FANOUT_FORBIDDEN = ("--worker-cmd-template", "--timeout", "codex exec",
+                    "--model-map", "--adapter")
 
 
 def check_codex_fanout_section(text: str) -> list[str]:
     """Step 8 must call ``dispatch.py --pass <n>`` and leave the worker command and
     timeout to dispatch.py (adapter.json). No fenced block (any language, any
-    indentation: a model may run any of them) may carry a template override, a
-    timeout or a raw ``codex exec``; prose may name them in a ban."""
+    indentation: a model may run any of them) may carry a template, map or adapter override,
+    a timeout or a raw ``codex exec``; prose may name them in a ban."""
     fences = _fenced_blocks(text)
     out: list[str] = []
     if not any(_DISPATCH_PASS_RE.search(f) for f in fences):
@@ -188,7 +189,7 @@ def check_codex_fanout_section(text: str) -> list[str]:
         for token in _FANOUT_FORBIDDEN:
             if token in fence:
                 out.append(f"fan-out fenced block carries `{token}` (the worker command and "
-                           "timeout come from the bundle adapter)")
+                           "timeout come from the bundle adapter, the tier map from the review root)")
     return out
 
 

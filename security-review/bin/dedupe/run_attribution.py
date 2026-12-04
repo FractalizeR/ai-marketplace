@@ -191,6 +191,7 @@ def summarize(log: dict, parsed_slice_ids: set[str] | frozenset = frozenset()) -
             "outcome": outcome,
             "fallback_used": any(a.get("kind") == "fallback" for a in attempts),
             "custom_template": bool(e.get("custom_template")),
+            "custom_adapter": bool(e.get("custom_adapter")),
             "attempts": attempts,
         }
     return RunSlicesSummary(slices=out)
@@ -218,5 +219,9 @@ def render_lines(summary: RunSlicesSummary) -> list[str]:
                          f"({', '.join(b['recovered'])}), last attempt models: {last}")
         if b["failed"]:
             parts.append(f"{len(b['failed'])} failed ({', '.join(b['failed'])})")
+        adapter_ids = [i for i in sorted(summary.slices)
+                       if summary.slices[i]["tier"] == tier and summary.slices[i]["custom_adapter"]]
+        if adapter_ids:
+            parts.append(f"{len(adapter_ids)} via a non-default adapter ({', '.join(adapter_ids)})")
         lines.append(f"- Executed, {tier} tier: " + "; ".join(parts))
     return lines

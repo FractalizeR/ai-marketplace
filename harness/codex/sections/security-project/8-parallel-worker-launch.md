@@ -11,7 +11,6 @@ The plan runs in **two passes**, by the slices' `pass` field (step 7). Pass 2 is
 python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \
   --plan "<REVIEW_ROOT>/waves_plan.json" \
   --pass 1 \
-  --model-map "<REVIEW_ROOT>/.model_map.json" \
   --project-root "<PROJECT_ROOT>" \
   --review-root "<REVIEW_ROOT>" \
   --core-root "${FR_SECURITY_CORE_ROOT}" \
@@ -20,7 +19,7 @@ python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \
   --allow-gaps
 ```
 
-**Barrier.** Exit 0 (every pass-1 wave file present) or exit 1 (gaps recorded, JSON result printed) → do step 9 for every pass-1 slice — read the result, recover wave files from captures — and only then launch pass 2. Exit 1 here is not fatal: a pass-1 gap does not block pass 2, the second pass just sees fewer headers. Exit 2 (configuration error, e.g. an unreadable plan or model map) → stop and show the error.
+**Barrier.** Exit 0 (every pass-1 wave file present) or exit 1 (gaps recorded, JSON result printed) → do step 9 for every pass-1 slice — read the result, recover wave files from captures — and only then launch pass 2. Exit 1 here is not fatal: a pass-1 gap does not block pass 2, the second pass just sees fewer headers. Exit 2 (configuration error, e.g. an unreadable plan or a missing or unusable `<REVIEW_ROOT>/.model_map.json`) → stop and show the error.
 
 **Pass 2** — only when the plan has `pass: 2` slices (`--quick` / `--no-sweep` leave none); afterwards do step 9 for its slices:
 
@@ -28,7 +27,6 @@ python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \
 python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \
   --plan "<REVIEW_ROOT>/waves_plan.json" \
   --pass 2 \
-  --model-map "<REVIEW_ROOT>/.model_map.json" \
   --project-root "<PROJECT_ROOT>" \
   --review-root "<REVIEW_ROOT>" \
   --core-root "${FR_SECURITY_CORE_ROOT}" \
@@ -38,6 +36,8 @@ python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \
 ```
 
 **Do not build the worker command.** The dispatcher takes the worker command from the bundle's `adapter.json` (`worker_invocation`: `codex exec` with the tier model, the reasoning effort from the tier map, `-C {project_root}`, `--add-dir {review_root}` for the wave-file write outside `project_root`, `-o {capture}` for the safety net, and the read-follow prompt). Never pass a `--worker-cmd-template` override, never pass `--timeout`, and never rewrite, shorten or "soften" the worker command or its prompt — not to work around a refusal, a timeout or anything else. The slice inputs reach the worker through the per-slice config file the dispatcher writes from the plan.
+
+**The model map, reasoning effort and fallback model are the operator's decision** (`frsr --models/--effort/--fallback`, saved in `<REVIEW_ROOT>/.model_map.json`, which the dispatcher reads by itself). Never copy, edit or pass another map or adapter, and never drop the fallback from a copy.
 
 **Provider refusals are the dispatcher's business.** When a worker's output tail shows the provider refusing the task, the dispatcher classifies the slice as `refused` and, if a fallback worker is configured in the adapter (the adapter always carries `fallback_invocation`; the fallback is enabled by `fallback_model` in the tier map, set with `frsr --fallback`), re-runs that slice with it on its own. Do nothing yourself: no retries, no rephrased prompt, no manual re-launch. What the dispatcher could not save shows up as a gap (step 9).
 
