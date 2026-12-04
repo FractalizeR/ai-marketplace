@@ -15,7 +15,7 @@ from pathlib import Path
 import _common
 from _common import PLUGIN_ROOT, REPO_ROOT
 
-from gates import check_codex_dispatch_template
+from gates import check_codex_defensive_wording, check_codex_dispatch_template
 import build
 import bundle
 
@@ -74,6 +74,19 @@ class BundleTopologyTests(unittest.TestCase):
             parts = p.relative_to(self.core).parts
             self.assertNotIn("tests", parts, f"test fixture leaked: {p}")
             self.assertNotIn("__pycache__", parts, f"bytecode leaked: {p}")
+
+    def test_bundled_checklists_are_the_rewritten_ones(self):
+        expected = bundle.codex_checklists(PLUGIN_ROOT)
+        bundled = {p.relative_to(self.core / "checklists"): p.read_text(encoding="utf-8")
+                   for p in (self.core / "checklists").rglob("*.md")}
+        self.assertEqual(bundled, expected)
+        for rel, text in bundled.items():
+            self.assertEqual(check_codex_defensive_wording(text), [], str(rel))
+
+    def test_bundled_worker_is_defensive(self):
+        text = (self.core / "agents" / "security.md").read_text(encoding="utf-8")
+        self.assertEqual(check_codex_defensive_wording(text), [])
+        self.assertIn("Trigger condition", text)
 
     def test_skills_carry_nonempty_frontmatter(self):
         text = (self.plugin / "skills" / "security-project" / "SKILL.md").read_text(encoding="utf-8")

@@ -62,9 +62,32 @@ def _iter_bundled_files(src_root: Path):
         yield path, rel
 
 
+# The checklists' methodology paragraph, reworded for the Codex worker's defensive
+# framing; Claude keeps the original. Longest variant first: the shorter one is
+# its substring.
+_CODEX_CHECKLIST_REWRITES = (
+    ("sink + a concrete exploit path", "sink, and the control that is missing or broken"),
+    ("sink + concrete exploit path", "sink, and the control that is missing or broken"),
+)
+
+
+def rewrite_checklist_for_codex(text: str) -> str:
+    for old, new in _CODEX_CHECKLIST_REWRITES:
+        text = text.replace(old, new)
+    return text
+
+
+def codex_checklists(plugin_root: Path) -> dict[Path, str]:
+    """``{rel path under checklists/: rewritten text}`` for every bundled ``.md``."""
+    src = plugin_root / "checklists"
+    return {rel: rewrite_checklist_for_codex(path.read_bytes().decode("utf-8"))
+            for path, rel in _iter_bundled_files(src) if path.suffix == ".md"}
+
+
 def bundle_core(out_root: Path, *, plugin_root: Path) -> list[Path]:
     """Copy ``bin/`` (minus tests/__pycache__) + ``checklists/`` into
-    ``<out_root>/core/``. Returns the sorted list of written destination paths."""
+    ``<out_root>/core/``, checklists rewritten by ``rewrite_checklist_for_codex``.
+    Returns the sorted list of written destination paths."""
     core = out_root / "core"
     written: list[Path] = []
     for sub in ("bin", "checklists"):
@@ -74,7 +97,12 @@ def bundle_core(out_root: Path, *, plugin_root: Path) -> list[Path]:
         for path, rel in _iter_bundled_files(src):
             dest = core / sub / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, dest)
+            if sub == "checklists" and path.suffix == ".md":
+                text = rewrite_checklist_for_codex(path.read_bytes().decode("utf-8"))
+                dest.write_bytes(text.encode("utf-8"))
+                shutil.copystat(path, dest)
+            else:
+                shutil.copy2(path, dest)
             written.append(dest)
     return sorted(written)
 

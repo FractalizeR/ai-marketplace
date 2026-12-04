@@ -3,7 +3,8 @@
 Each artifact (``commands/*.md``, ``agents/*.md``) is split into sections and
 rendered by ``derive.derive_artifact`` (authored templates for the
 harness-coupled sections, token substitution for the rest), then gated
-(``gates.check_codex_output``).
+(``gates.check_codex_output``); the checklists are gated as the bundle rewrites
+them (``bundle.rewrite_checklist_for_codex``).
 
   --mode=check  (default)  render in memory, run the structural gates, the
                            authored-config validation and a determinism re-render;
@@ -34,9 +35,10 @@ from derive import (
     refreshed_templates,
     template_set_problems,
 )
-from gates import check_codex_output
+from gates import check_codex_defensive_wording, check_codex_output
 from bundle import (
     bundle_core,
+    codex_checklists,
     copy_codex_static_configs,
     place_codex_marketplace,
     write_build_info,
@@ -67,6 +69,13 @@ def _gate(rendered: dict[Path, str]) -> list[str]:
         is_skill = kind_for(path) is ArtifactKind.COMMAND
         out += [f"{path.name}: {v}" for v in check_codex_output(text, is_skill=is_skill)]
     return out
+
+
+def _gate_checklists(plugin_root: Path) -> list[str]:
+    """The bundled checklists as ``bundle_core`` writes them, gated in memory."""
+    return [f"checklists/{rel}: {v}"
+            for rel, text in codex_checklists(plugin_root).items()
+            for v in check_codex_defensive_wording(text)]
 
 
 def codex_out_path(path: Path, plugin_out: Path) -> Path:
@@ -160,7 +169,8 @@ def _run_codex(args) -> int:
     # write is fail-closed on the same problems before emitting. It derives + validates
     # the plugin name itself, so a bad name is a structured gate problem (exit 1), not
     # an unhandled exception.
-    violations = validate_codex_configs(_HARNESS_CODEX) + violations + _gate(rendered)
+    violations = (validate_codex_configs(_HARNESS_CODEX) + violations + _gate(rendered)
+                  + _gate_checklists(args.plugin_root))
 
     if args.mode == "write":
         out = (args.out or _DIST_CODEX).resolve()

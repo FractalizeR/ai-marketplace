@@ -1,15 +1,19 @@
 """Codex structural gate tests + full Codex build integration."""
 
+import contextlib
+import io
 import unittest
+from pathlib import Path
 
 import _common
-from _common import ARTIFACTS
+from _common import ARTIFACTS, PLUGIN_ROOT
 
 from unittest import mock
 
 import build as build_cli
+from bundle import codex_checklists, rewrite_checklist_for_codex
 from derive import ArtifactKind
-from gates import (check_codex_output, check_codex_dispatch_template,
+from gates import (check_codex_defensive_wording, check_codex_output, check_codex_dispatch_template,
                    check_codex_fanout_section, check_codex_fallback_invocation,
                    check_codex_worker_placeholders)
 from build import render_codex_artifact
@@ -300,6 +304,77 @@ class FullBuildIntegrationTests(unittest.TestCase):
         self.assertTrue(any("[4-recon-phase]" in p for p in problems), problems)
         self.assertTrue(any("[8-parallel-worker-launch]" in p for p in problems), problems)
         self.assertTrue(any("`dispatch.py`" in p for p in problems), problems)
+
+
+class DefensiveWordingTests(unittest.TestCase):
+    """Claude keeps the original prose; the Codex worker and the bundled checklists
+    carry the defensive-review wording."""
+
+    PHRASES = ("concrete exploit", "Concrete Payload", "EXPLOITATION SCENARIO", "exploit path")
+
+    def test_gate_flags_each_phrase_case_insensitively(self):
+        for phrase in self.PHRASES:
+            with self.subTest(phrase=phrase):
+                self.assertTrue(check_codex_defensive_wording(f"a {phrase} b"))
+                self.assertTrue(check_codex_output(f"a {phrase} b", is_skill=False))
+        self.assertEqual(check_codex_defensive_wording("traced data path"), [])
+
+    def test_rewrite_covers_both_variants(self):
+        for src in ("sink + a concrete exploit path)", "sink + concrete exploit path)"):
+            with self.subTest(src=src):
+                self.assertEqual(rewrite_checklist_for_codex(src),
+                                 "sink, and the control that is missing or broken)")
+
+    def test_rendered_worker_is_defensive(self):
+        out, problems = render_codex_artifact(PLUGIN_ROOT / "agents" / "security.md")
+        self.assertEqual(problems, [])
+        self.assertEqual(check_codex_defensive_wording(out), [])
+        self.assertIn("Trigger condition", out)
+        self.assertIn("This is a defensive review.", out)
+
+    def test_claude_worker_keeps_its_wording(self):
+        text = (PLUGIN_ROOT / "agents" / "security.md").read_text(encoding="utf-8")
+        self.assertIn("Exploitation scenario", text)
+
+    def test_every_methodology_paragraph_is_rewritten(self):
+        rewritten = codex_checklists(PLUGIN_ROOT)
+        with_paragraph = 0
+        for rel, text in rewritten.items():
+            with self.subTest(checklist=str(rel)):
+                self.assertEqual(check_codex_defensive_wording(text), [])
+                source = (PLUGIN_ROOT / "checklists" / rel).read_text(encoding="utf-8")
+                if "These are typical patterns" in source:
+                    with_paragraph += 1
+                    self.assertNotEqual(text, source)
+                    self.assertIn("the control that is missing or broken", text)
+        self.assertGreater(with_paragraph, 0)
+
+    def test_check_fails_on_unrewritten_checklist(self):
+        fake = {Path("core/x.md"): "sink + an exploit path"}
+        with mock.patch.object(build_cli, "codex_checklists", lambda root: fake), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = build_cli.main(["--mode=check"])
+        self.assertEqual(rc, 1)
+        self.assertIn("checklists/core/x.md: offensive wording", err.getvalue())
+
+    def test_check_fails_on_offensive_template(self):
+        real = build_cli.load_templates
+
+        def offensive(name, root):
+            tpls = real(name, root)
+            if name == "security":
+                goal = tpls["goal"]
+                tpls["goal"] = goal.__class__(goal.path, goal.source_sha256,
+                                              goal.body + "\nGive a concrete payload.\n")
+            return tpls
+
+        with mock.patch.object(build_cli, "load_templates", offensive), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            rc = build_cli.main(["--mode=check"])
+        self.assertEqual(rc, 1)
+        self.assertIn("security.md: offensive wording 'concrete payload'", err.getvalue())
 
 
 if __name__ == "__main__":

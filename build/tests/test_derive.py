@@ -180,11 +180,14 @@ class TemplateTests(unittest.TestCase):
         self.assertIn("## A\nbody\n", out)
 
     def test_real_templates_all_carry_current_hashes(self):
-        templates = load_templates("security-project", TEMPLATES)
-        self.assertTrue(templates)
-        _out, problems = derive_artifact(read(PROJECT), kind=ArtifactKind.COMMAND,
-                                         name="security-project", templates=templates)
-        self.assertEqual(problems, [])
+        for path, kind in ((PROJECT, ArtifactKind.COMMAND),
+                           (PLUGIN_ROOT / "agents" / "security.md", ArtifactKind.AGENT)):
+            with self.subTest(artifact=path.stem):
+                templates = load_templates(path.stem, TEMPLATES)
+                self.assertTrue(templates)
+                _out, problems = derive_artifact(read(path), kind=kind,
+                                                 name=path.stem, templates=templates)
+                self.assertEqual(problems, [])
 
 
 class RefreshTests(unittest.TestCase):

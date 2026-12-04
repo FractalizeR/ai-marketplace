@@ -2,7 +2,7 @@
 
 > This checklist extends `core/auth.md` for projects that use JSON Web Tokens. On instruction conflict, this file takes precedence as the more specific layer. The worker loads both files at once.
 
-**These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink, and the control that is missing or broken) — reporting is **mandatory**, even if it does not fall under any item below. The checklist is a search-priority pointer, not a filter.
+**These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink + concrete exploit path) — reporting is **mandatory**, even if it does not fall under any item below. The checklist is a search-priority pointer, not a filter.
 
 > **Scope note**: This checklist primarily targets JWS-based tokens (header-then-payload-then-signature, with `alg`/`kid`/`jku`/`jwk` headers). PASETO tokens (`paragonie/paseto`) have a different attack surface — no algorithm-confusion or kid-injection vector — but the storage, transport, and lifecycle items (storage in localStorage, missing rotation, etc.) still apply. Skip JWS-header rules when the project uses PASETO exclusively.
 

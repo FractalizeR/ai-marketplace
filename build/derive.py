@@ -176,6 +176,20 @@ REQUIRED_TEMPLATES: dict[str, frozenset[str]] = {
         "8-parallel-worker-launch",
         "9-safety-net-progress-per-worker",
     }),
+    # The Codex worker gets the defensive-review wording; Claude keeps its own.
+    "security": frozenset({
+        "goal",
+        "key-instruction-on-open-ended-category-list",
+        "two-modes-of-finding-justification",
+        "required-finding-fields",
+        "required-output-format",
+        "hard-exclusions-noise-policy",
+        "confidence-guideline",
+        "rule-for-flow-level-flaws-auth-session-oauth-crypto-at-rest-missing-defense",
+        "example-1-sink-based-critical-sql-injection-via-whereraw-laravel",
+        "example-2-missing-defense-critical-oauth-callback-without-state-parameter",
+        "quality-criteria-all-must-hold",
+    }),
 }
 
 
