@@ -59,7 +59,7 @@ The following layer slots are reserved for future content. Files do not exist ye
 
 Every checklist (core and every non-core layer) includes a standard methodology block. **Do not change the wording** — workers recognize this block when loading:
 
-> **These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink, and the control that is missing or broken) — reporting is **mandatory**, even if it does not fall under any item below. The checklist is a search-priority pointer, not a filter.
+> **These are typical patterns of the category, not an exhaustive list.** If you discover an exploitable vulnerability that passes the methodology (input source → transformations → sink + concrete exploit path) — reporting is **mandatory**, even if it does not fall under any item below. The checklist is a search-priority pointer, not a filter.
 
 For non-core files, the precedence anchor (about the resolution chain) goes **before** this header.
 

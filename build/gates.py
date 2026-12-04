@@ -11,6 +11,8 @@ The derived prose has no byte oracle, so these gates are the safety net:
     command keys (``allowed-tools`` / ``argument-hint``); a worker agent carries none.
   * xref — no orchestrator *file* ref (``security-project.md``) survives; the
     standalone skill cannot resolve it.
+  * defensive wording — no ``CODEX_FORBIDDEN_WORDING`` phrase in a rendered
+    artifact or a bundled (rewritten) checklist.
 
 Semantic correctness of the authored templates is out of scope here (it is the live
 gate); a cheap template↔dispatcher structural assertion lives in
@@ -86,7 +88,7 @@ def check_codex_output(text: str, *, is_skill: bool) -> list[str]:
     ``validate_plugin.py`` would reject). ``is_skill`` distinguishes an orchestrator
     skill (must carry name+description frontmatter) from a worker agent (frontmatter
     stripped → must NOT begin with a Claude ``---`` block, E-C3)."""
-    violations = _leak_violations(text)
+    violations = _leak_violations(text) + check_codex_defensive_wording(text)
     fm = _FRONTMATTER_RE.match(text)
     if is_skill:
         if not fm:
@@ -107,6 +109,17 @@ def check_codex_output(text: str, *, is_skill: bool) -> list[str]:
     if xref:
         violations.append(f"unresolved orchestrator file ref: {xref.group(0)!r}")
     return violations
+
+
+# Codex prose (rendered artifacts and bundled checklists) frames the audit as a
+# defensive review; these phrases come back only when a Claude section is
+# rendered untemplated or a checklist paragraph escapes the bundle rewrite.
+CODEX_FORBIDDEN_WORDING = re.compile(
+    r"concrete exploit|concrete payload|exploitation scenario|exploit path", re.IGNORECASE)
+
+
+def check_codex_defensive_wording(text: str) -> list[str]:
+    return [f"offensive wording {m.group(0)!r}" for m in CODEX_FORBIDDEN_WORDING.finditer(text)]
 
 
 # Codex has no named agents: a worker gets its role prose by reading a bundled

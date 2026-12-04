@@ -177,16 +177,21 @@ class RequiredTemplateTests(unittest.TestCase):
                 return capture_main(["--mode=check"])
 
     def test_manifest_matches_the_authored_templates(self):
-        authored = {p.stem for p in (build_cli._TEMPLATES / "security-project").glob("*.md")}
-        self.assertEqual(set(REQUIRED_TEMPLATES["security-project"]), authored)
+        authored_dirs = {d.name for d in build_cli._TEMPLATES.iterdir() if d.is_dir()}
+        self.assertEqual(set(REQUIRED_TEMPLATES), authored_dirs)
+        for name, anchors in REQUIRED_TEMPLATES.items():
+            with self.subTest(artifact=name):
+                authored = {p.stem for p in (build_cli._TEMPLATES / name).glob("*.md")}
+                self.assertEqual(set(anchors), authored)
 
     def test_every_required_template_is_enforced(self):
-        for anchor in sorted(REQUIRED_TEMPLATES["security-project"]):
-            with self.subTest(anchor=anchor):
-                rc, err = self._check_without(
-                    lambda root: (root / "security-project" / f"{anchor}.md").unlink())
-                self.assertEqual(rc, 1)
-                self.assertIn(f"required template security-project/{anchor}.md is missing", err)
+        for name, anchors in sorted(REQUIRED_TEMPLATES.items()):
+            for anchor in sorted(anchors):
+                with self.subTest(artifact=name, anchor=anchor):
+                    rc, err = self._check_without(
+                        lambda root: (root / name / f"{anchor}.md").unlink())
+                    self.assertEqual(rc, 1)
+                    self.assertIn(f"required template {name}/{anchor}.md is missing", err)
 
     def test_template_dir_for_unknown_artifact_fails(self):
         def add_orphan_dir(root):
