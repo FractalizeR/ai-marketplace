@@ -611,6 +611,10 @@ def dispatch_role(
     # Freshness for roles: remove a stale artifact before the run.
     if artifact_path.exists():
         artifact_path.unlink()
+    # The recon command writes its `codex exec -o` capture here; codex exits 1 at
+    # once when the directory is missing, which a fresh review root never has.
+    if roots.capture_dir is not None:
+        roots.capture_dir.mkdir(parents=True, exist_ok=True)
 
     result = runner(argv, timeout)
     output_present = artifact_path.exists()

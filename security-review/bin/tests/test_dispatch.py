@@ -345,6 +345,22 @@ class RoleDispatchTests(unittest.TestCase):
             dp.dispatch_role("recon", command_builder=cb, runner=runner, roots=roots)
             self.assertEqual(calls["n"], 1)
 
+    def test_role_creates_capture_dir_before_the_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            base = make_roots(Path(d))
+            roots = Roots(project_root=base.project_root, review_root=base.review_root,
+                          core_root=base.core_root,
+                          capture_dir=base.review_root / "captures")
+            seen = {}
+
+            def runner(argv, timeout):
+                seen["dir"] = roots.capture_dir.is_dir()
+                return RunResult(returncode=0, stdout="", stderr="", timed_out=False)
+
+            dp.dispatch_role("recon", command_builder=lambda r, x: ["w", r],
+                             runner=runner, roots=roots)
+            self.assertTrue(seen["dir"])
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         import io
