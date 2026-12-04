@@ -11,17 +11,18 @@ The worker prompt asks for the fact of a vulnerability and how it is reached, no
 ### Changed
 
 - **Defensive framing of the worker prompt.** A finding is established by the traced data path (source → transformations → sink) and the control that is missing or broken; workers no longer write exploit code, payloads or step-by-step attack instructions. The methodology line in every checklist follows. Some orchestrator models declined to dispatch workers whose prompt demanded a concrete exploit path; with this framing they dispatch.
-- **`Exploitation scenario` becomes `Trigger condition`** — who reaches the code with what kind of input or action, in plain words. Dedupe parses both keys, so re-running it over earlier wave files keeps working; those findings keep their old field label in REPORT.md, which replays the worker's text.
+- **`Exploitation scenario` becomes `Trigger condition`** — who reaches the code with what kind of input or action, in plain words. Dedupe reads either key into the same internal field; earlier wave files keep their old label in REPORT.md, which replays the worker's text.
 - **The Codex dispatcher reads the tier map only from `<review_root>/.model_map.json`.** An orchestrator could pass a copy without the operator's fallback model and silently disable it.
 - **fr-audit-triage 0.6.1:** the unit template's `Exploitation / Impact` heading becomes `Impact — trigger condition(s) + consequences`.
 
 ### Added
 
-- **`custom_adapter` in `dispatch_log.json`** (and `run.slices`, `## Run`): set when a slice ran with an adapter other than the bundle's own.
+- **`custom_adapter` in `dispatch_log.json`** (and `run.slices`, `## Run`): set when an adapter other than the bundle's own was actually loaded for the run.
+- **`fallback_model_configured` in `dispatch_log.json`** (and `run.slices`): the fallback model of the tier map at dispatch time (`null` for none). `## Run` shows it as `Fallback model configured` and flags slices that disagree; a journal from before this key reads as unknown.
 
 ### Removed
 
-- **`dispatch.py --model-map`.** The step 8 gate also forbids `--adapter` in the fan-out template.
+- **`dispatch.py --model-map`.** The step 8 gate also forbids `--adapter` and `model_resolver` in the fan-out template. `dispatch.py` no longer accepts abbreviated options (`--adapt`, `--worker-cmd`).
 
 ### Fixed
 

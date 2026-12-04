@@ -173,7 +173,7 @@ def _fenced_blocks(text: str) -> list[str]:
 
 _DISPATCH_PASS_RE = re.compile(r"dispatch\.py\b[^`]*?--pass\b", re.DOTALL)
 _FANOUT_FORBIDDEN = ("--worker-cmd-template", "--timeout", "codex exec",
-                    "--model-map", "--adapter")
+                    "--model-map", "--adapter", "model_resolver")
 
 
 def check_codex_fanout_section(text: str) -> list[str]:
