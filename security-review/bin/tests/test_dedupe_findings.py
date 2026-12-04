@@ -191,9 +191,30 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(f.category, "oauth_state_missing")
         self.assertEqual(f.description, "OAuth state missing")
         self.assertEqual(f.data_path, "X -> Y -> src/X.php:1")
-        self.assertEqual(f.exploit, "test payload")
+        self.assertEqual(f.trigger, "test payload")
         self.assertEqual(f.impact, "test impact")
         self.assertEqual(f.recommendation, "test fix")
+
+    def test_parses_trigger_condition_key(self):
+        """`Trigger condition` is the current field; the legacy
+        `Exploitation scenario` key still fills the same attribute."""
+        md = _mk_finding_md(
+            n=1,
+            sink_file="src/X.php",
+            sink_line=1,
+            sink_kind="csrf_missing",
+            root_cause_family="authz",
+            enclosing_symbol="X::m",
+            sink_snippet="$x = 1;",
+            category="oauth_state_missing",
+            description="OAuth state missing",
+        )
+        self.assertIn("Exploitation scenario", md)
+        current = md.replace("Exploitation scenario", "Trigger condition")
+        p = _write_findings(current, "SECURITY_REVIEW_RESULTS_W1.md")
+        self.assertEqual(df.parse_findings_file(p)[0].trigger, "test payload")
+        legacy = _write_findings(md, "SECURITY_REVIEW_RESULTS_W2.md")
+        self.assertEqual(df.parse_findings_file(legacy)[0].trigger, "test payload")
 
     def test_parses_multiple_findings(self):
         md = _mk_finding_md(

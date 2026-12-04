@@ -492,8 +492,8 @@ def _parse_finding_block(header: str, body: str, source_file: str = "", slice_id
             f.description = value
         elif key == "Data path":
             f.data_path = value
-        elif key == "Exploitation scenario":
-            f.exploit = value
+        elif key in ("Trigger condition", "Exploitation scenario"):
+            f.trigger = value
         elif key == "Impact":
             f.impact = value
         elif key == "Recommendation":

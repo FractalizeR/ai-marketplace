@@ -354,7 +354,7 @@ class Finding:
     sink_snippet: str = ""
     description: str = ""
     data_path: str = ""
-    exploit: str = ""
+    trigger: str = ""
     impact: str = ""
     recommendation: str = ""
     discovered_via: str = ""
