@@ -30,10 +30,14 @@ by an in-repo build (`build/`), so there is no parallel implementation to drift.
 The build only reads the Claude artifacts; the derived harness is checked by
 structural gates (see [How it is built](#how-it-is-built)).
 
-The portable engine — the recon/plan/dedupe Python under `security-review/bin/`,
-the PHP metadata sandbox, and the `checklists/` — is **identical everywhere**. On
-Codex it is copied into the bundle's `core/` directory, which
-operators reference through the `FR_SECURITY_CORE_ROOT` environment variable.
+The portable engine — the recon/plan/dedupe Python under `security-review/bin/`
+and the PHP metadata sandbox — is **identical everywhere**. On Codex it is copied
+into the bundle's `core/` directory, which operators reference through the
+`FR_SECURITY_CORE_ROOT` environment variable. The checklists and the worker
+prompt are not identical: the Codex bundle rewrites each checklist's methodology
+line (`bundle.rewrite_checklist_for_codex`), and the `security` agent has Codex
+section templates with defensive wording (no exploit code, payloads or attack
+steps; a `Trigger condition` field). Claude uses the repository text as is.
 
 ---
 

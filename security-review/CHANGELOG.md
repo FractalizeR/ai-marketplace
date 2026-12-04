@@ -19,7 +19,7 @@ Worker prompt wording is now chosen per provider, the provider-refusal fallback 
 
 ### Removed
 
-- **The provider-refusal fallback** (`frsr --fallback`, `model_resolver.py --fallback`, the tier map's `fallback_model`, the adapter's `fallback_invocation`). A slice the primary provider refuses stays a `refused` coverage gap in the report; it is not re-run on another provider. `--fallback` now exits with an error; a saved map that still carries `fallback_model` stays usable, the key is ignored with a note and dropped on the next `frsr --models`; an adapter carrying `fallback_invocation` fails the build and the dispatcher. Journals of earlier runs that contain fallback attempts still render, and `run.slices` keeps `fallback_used` (`false` for new runs).
+- **The provider-refusal fallback** (`frsr --fallback`, `model_resolver.py --fallback`, the tier map's `fallback_model`, the adapter's `fallback_invocation`). A slice the primary provider refuses stays a `refused` coverage gap in the report; it is not re-run on another provider. `--fallback` now exits with an error; a saved map that still carries `fallback_model` stays usable, the key is ignored with a note and dropped the next time the map is saved (`frsr --models` or `--effort`); an adapter carrying `fallback_invocation` fails the build and the dispatcher. Journals of earlier runs that contain fallback attempts still render, and `run.slices` keeps `fallback_used` (`false` for new runs).
 - **`dispatch.py --model-map`.** The step 8 gate also forbids `--adapter` and `model_resolver` in the fan-out template, and `dispatch.py` no longer accepts abbreviated options.
 
 ### Fixed

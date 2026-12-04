@@ -420,7 +420,8 @@ class RemovedFallbackTests(unittest.TestCase):
             msg = err.getvalue()
             self.assertIn("fallback_model", msg)
             self.assertIn("removed in 5.6.0", msg)
-            self.assertIn("frsr --models", msg)
+            self.assertIn("dropped the next time the map is saved", msg)
+            self.assertIn("`frsr --models` or `--effort`", msg)
 
     def test_map_without_the_key_is_silent(self):
         with tempfile.TemporaryDirectory() as d:
@@ -449,6 +450,15 @@ class RemovedFallbackTests(unittest.TestCase):
             self.assertEqual(err, "")
             self.assertEqual(json.loads((Path(d) / ".model_map.json").read_text()),
                              {"high": "c", "fast": "d"})
+
+    def test_effort_only_write_drops_the_key_without_a_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._write(d, fallback_model="model-x")
+            rc, _, err = self._run(["--review-root", d, "--effort", "high"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(err, "")
+            self.assertEqual(json.loads((Path(d) / ".model_map.json").read_text()),
+                             {"high": "a", "fast": "b", "effort": "high"})
 
     def test_fallback_flag_is_a_removed_error_and_writes_nothing(self):
         with tempfile.TemporaryDirectory() as d:

@@ -314,7 +314,7 @@ class FrsrTests(unittest.TestCase):
                 self.assertEqual(rc, 0, err)
                 self.assertIn("models high=saved-big fast=saved-small", out)
                 self.assertIn("removed in 5.6.0", err)
-                self.assertIn("frsr --models", err)
+                self.assertIn("dropped the next time the map is saved", err)
                 self.assertNotIn("fallback=", out)
                 self.assertNotIn("model-x", out)
 

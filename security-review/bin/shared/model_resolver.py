@@ -194,8 +194,8 @@ def warn_ignored(path: Path, status: str) -> None:
     elif status == "usable" and has_dead_fallback(path):
         print(
             f"model_resolver: ignoring `{DEAD_FALLBACK_KEY}` in {path}: the provider-refusal "
-            f"fallback was removed in 5.6.0; the key is dead and disappears on the next "
-            f"`frsr --models high=<id>,fast=<id>`",
+            f"fallback was removed in 5.6.0; the key is dead and is dropped the next time "
+            f"the map is saved (`frsr --models` or `--effort`)",
             file=sys.stderr,
         )
 
@@ -252,13 +252,14 @@ def parse_cli_effort(spec: str) -> str | None:
 
 
 def compute(*, review_root: Path | None, models: str | None = None,
-            effort=UNSET) -> TierMap:
+            effort=UNSET, saving: bool = False) -> TierMap:
     """The map a real run would use, without writing. `effort` is an
-    already-parsed value (None clears, UNSET keeps the saved one)."""
+    already-parsed value (None clears, UNSET keeps the saved one); `saving`
+    says the caller persists the result."""
     status, saved = (inspect_persisted(review_root) if review_root is not None
                      else ("absent", None))
-    # With --models the dead key is dropped by this very save: no note.
-    if review_root is not None and (models is None or status != "usable"):
+    # A save drops the dead key, and `--models` implies one: no note.
+    if review_root is not None and not (status == "usable" and (models is not None or saving)):
         warn_ignored(_model_map_path(Path(review_root)), status)
     if models is not None:
         base = parse_cli_models(models)
@@ -284,8 +285,10 @@ def resolve(*, review_root: Path, models: str | None = None,
             effort=UNSET) -> TierMap:
     """`--models` replaces the tiers; `effort` sets or clears its field; whatever is
     left out keeps the saved value. Written only when a flag was given."""
-    tier_map = compute(review_root=review_root, models=models, effort=effort)
-    if models is not None or effort is not UNSET:
+    saving = models is not None or effort is not UNSET
+    tier_map = compute(review_root=review_root, models=models, effort=effort,
+                       saving=saving)
+    if saving:
         persist(tier_map, review_root)
     return tier_map
 
