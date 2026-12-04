@@ -6,6 +6,8 @@ simulates exit/write behaviour; no real `codex` binary is invoked.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import re
@@ -933,6 +935,51 @@ class AdapterInvocationTests(unittest.TestCase):
                     self.assertEqual(rc, 0)
                     e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
                     self.assertIs(e["custom_adapter"], expected)
+
+    def test_adapter_not_loaded_is_not_custom_adapter(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            other = d / "other-adapter.json"
+            other.write_text(REAL_ADAPTER.read_text(encoding="utf-8"), encoding="utf-8")
+
+            def runner(argv, timeout):
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            from unittest import mock
+            with mock.patch.object(dp, "DEFAULT_ADAPTER_PATH", REAL_ADAPTER):
+                rc = dp.main(self._inputs(d) + [
+                    "--adapter", str(other),
+                    "--worker-cmd-template", "worker slice_id={slice_id}"], runner=runner)
+            self.assertEqual(rc, 0)
+            e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
+            self.assertIs(e["custom_adapter"], False)
+
+    def test_abbreviated_options_are_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for flag, val in (("--adapt", "x.json"), ("--worker-cmd", "w {slice_id}")):
+                with self.subTest(flag=flag), self.assertRaises(SystemExit) as cm, \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    dp.main(self._inputs(d) + [flag, val], runner=lambda a, t: None)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_journal_records_configured_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+
+            def runner(argv, timeout):
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            for fb, expected in ((None, None), ("fb-model", "fb-model")):
+                with self.subTest(fb=fb):
+                    tm = TierMap.from_dict({"high": "HIGH-ID", "fast": "FAST-ID",
+                                            **({"fallback_model": fb} if fb else {})})
+                    dp.main(self._inputs(d, tm) + ["--adapter", str(REAL_ADAPTER)], runner=runner)
+                    e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
+                    self.assertIn("fallback_model_configured", e)
+                    self.assertEqual(e["fallback_model_configured"], expected)
 
     def test_journal_model_known_and_effort_with_real_adapter(self):
         with tempfile.TemporaryDirectory() as d:

@@ -322,6 +322,7 @@ def build_dispatch_log_entry(slice: Mapping, tier: str, tier_map: TierMap,
         "model_known": bool(template) and "{model}" in template,
         "custom_template": bool(custom_template),
         "custom_adapter": bool(custom_adapter),
+        "fallback_model_configured": tier_map.fallback_model or None,
         "pass": slice.get("pass", 1),
         "attempts": list(attempts),
         "outcome": attempts[-1]["outcome"] if attempts else None,
@@ -751,7 +752,8 @@ def make_role_command_builder(template: str) -> RoleCommandBuilder:
 
 
 def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Dispatch security review waves / roles")
+    parser = argparse.ArgumentParser(
+        description="Dispatch security review waves / roles", allow_abbrev=False)
     parser.add_argument("--plan", type=Path, default=None, help="plan JSON (list of slices)")
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--review-root", type=Path, required=True)
@@ -832,8 +834,7 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     if args.pass_no is not None:
         plan = [s for s in plan if s.get("pass", 1) == args.pass_no]
 
-    custom_adapter = (args.adapter is not None
-                      and args.adapter.resolve() != DEFAULT_ADAPTER_PATH.resolve())
+    custom_adapter = False
 
     # Templates are resolved and validated before dispatch_waves deletes any file.
     template = args.worker_cmd_template
@@ -841,7 +842,9 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     try:
         adapter = None
         if template is None or tier_map.fallback_model:
-            adapter = load_adapter(args.adapter or DEFAULT_ADAPTER_PATH)
+            adapter_path = args.adapter or DEFAULT_ADAPTER_PATH
+            adapter = load_adapter(adapter_path)
+            custom_adapter = adapter_path.resolve() != DEFAULT_ADAPTER_PATH.resolve()
         if template is None:
             template = adapter.get("worker_invocation")
             if not template:
