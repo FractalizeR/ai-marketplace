@@ -91,8 +91,8 @@ class ResolverError(Exception):
     """Model tier map missing or malformed."""
 
 
-# Placeholders a wave-worker command template (adapter `worker_invocation` /
-# `fallback_invocation`, or a `--worker-cmd-template` override) may use. `dispatch`
+# Placeholders a wave-worker command template (adapter `worker_invocation`, or a
+# `--worker-cmd-template` override) may use. `dispatch`
 # formats exactly these; build gates read the same set.
 WAVE_TEMPLATE_FIELDS = frozenset({
     "model", "project_root", "review_root", "core_root", "slice_id",

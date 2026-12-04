@@ -244,18 +244,12 @@ class AdapterValidationTests(unittest.TestCase):
     def test_real_adapter_is_clean(self):
         self.assertEqual(self._problems(), [])
 
-    def test_fallback_is_optional(self):
-        self.assertEqual(self._problems(fallback_invocation=_DROP), [])
-
-    def test_fallback_must_be_a_nonempty_string(self):
-        for bad in (5, "", "  "):
-            with self.subTest(bad=bad):
-                self.assertTrue(any("fallback_invocation" in p
-                                    for p in self._problems(fallback_invocation=bad)))
-
-    def test_bad_fallback_is_reported(self):
-        problems = self._problems(fallback_invocation="claude -p x --model {model}")
-        self.assertTrue(any("--safe-mode" in p for p in problems), problems)
+    def test_removed_fallback_invocation_is_a_build_error(self):
+        for value in ("codex exec -m {model} x", "", None):
+            with self.subTest(value=value):
+                problems = self._problems(fallback_invocation=value)
+                self.assertTrue(any("fallback_invocation was removed in 5.6.0" in p
+                                    for p in problems), problems)
 
     def test_unknown_placeholder_in_worker_template_is_reported(self):
         adapter = json.loads((HARNESS_ROOT / "adapter.json").read_text(encoding="utf-8"))

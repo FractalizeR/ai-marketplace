@@ -293,13 +293,41 @@ class FrsrTests(unittest.TestCase):
         self.assertIn("pre-5.0", err)
         self.assertNotIn("there is none", err)
 
-    def test_fallback_preview_states_the_sandbox_caveat(self):
-        rc, out, _ = self.run_frsr("--models", "high=big,fast=small", "--fallback", "model-x")
-        self.assertEqual(rc, 0)
-        self.assertIn("WITHOUT the Codex sandbox", out)
-        self.assertIn("fallback ones do not", out)
-        rc, out, _ = self.run_frsr("--models", "high=big,fast=small")
-        self.assertNotIn("WITHOUT the Codex sandbox", out)
+    def test_fallback_flag_is_removed_and_writes_nothing(self):
+        for flags in (["--fallback", "model-x"], ["--fallback=none"], ["--fallback"]):
+            with self.subTest(flags=flags):
+                rc, out, err = self.run_frsr("--models", "high=big,fast=small", *flags)
+                self.assertEqual(rc, 2)
+                self.assertIn("--fallback was removed in 5.6.0", err)
+                self.assertIn("coverage gap", err)
+                self.assertNotIn("codex exec", out)
+                self.assert_project_empty()
+
+    def test_saved_map_with_dead_fallback_is_used_with_a_note(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text(
+            '{"high": "saved-big", "fast": "saved-small", "fallback_model": "model-x"}')
+        for flags in ((), ("--effort", "high")):
+            with self.subTest(flags=flags):
+                rc, out, err = self.run_frsr(*flags)
+                self.assertEqual(rc, 0, err)
+                self.assertIn("models high=saved-big fast=saved-small", out)
+                self.assertIn("removed in 5.6.0", err)
+                self.assertIn("frsr --models", err)
+                self.assertNotIn("fallback=", out)
+                self.assertNotIn("model-x", out)
+
+    def test_go_with_models_drops_a_dead_fallback_key(self):
+        review = self.project / "security-review-codex"
+        review.mkdir()
+        (review / ".model_map.json").write_text(
+            '{"high": "h", "fast": "f", "effort": "low", "fallback_model": "model-x"}')
+        proc = self._run_with_path(self._fake_bin(codex="#!/bin/sh\n"),
+                                   "--go", "--models", "high=big,fast=small")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads((review / ".model_map.json").read_text()),
+                         {"high": "big", "fast": "small", "effort": "low"})
 
     def test_go_saves_map_with_real_resolver_then_execs_codex(self):
         fakebin = self.tmp / "fakebin"
@@ -338,11 +366,13 @@ class FrsrTests(unittest.TestCase):
             f.chmod(0o755)
         return fakebin
 
-    def test_help_documents_effort_and_fallback_semantics(self):
+    def test_help_documents_effort_semantics_and_no_fallback(self):
         _, out, _ = self.run_frsr("--help")
-        for text in ("--effort <level>", "--fallback <model-id>", '"config"', '"none"',
-                     "Absent: the saved value stays"):
+        for text in ("--effort <level>", '"config"', "Absent: the saved value stays",
+                     "coverage gap"):
             self.assertIn(text, out)
+        self.assertNotIn("--fallback", out)
+        self.assertNotIn("Claude CLI", out)
 
     def test_effort_preview_prints_passed_per_process_and_c_flag(self):
         (self.codex_home / "config.toml").write_text('model = "big"\nmodel_reasoning_effort = "low"\n')
@@ -358,8 +388,8 @@ class FrsrTests(unittest.TestCase):
         self.assertIn("reasoning effort=unknown", out)
         self.assertNotIn("model_reasoning_effort=", out)
 
-    def test_invalid_effort_and_fallback_rejected_before_any_write(self):
-        for flags in (["--effort", "High"], ["--fallback", ""], ["--fallback", "a b"]):
+    def test_invalid_effort_rejected_before_any_write(self):
+        for flags in (["--effort", "High"], ["--effort", ""]):
             with self.subTest(flags=flags):
                 rc, _, err = self.run_frsr("--models", "high=big,fast=small", *flags)
                 self.assertEqual(rc, 2)
@@ -375,14 +405,12 @@ class FrsrTests(unittest.TestCase):
     def test_effort_alone_updates_saved_map_view_and_keeps_tiers(self):
         review = self.project / "security-review-codex"
         review.mkdir()
-        (review / ".model_map.json").write_text(
-            '{"high": "saved-big", "fast": "saved-small", "fallback_model": "model-x"}')
+        (review / ".model_map.json").write_text('{"high": "saved-big", "fast": "saved-small"}')
         before = (review / ".model_map.json").read_text()
-        proc = self._run_with_path(self._fake_bin(claude="#!/bin/sh\n"), "--effort=high")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("orchestrator model=saved-big", proc.stdout)
-        self.assertIn("effort=high (passed per process)", proc.stdout)
-        self.assertIn("fallback=model-x (code leaves the primary provider)", proc.stdout)
+        rc, out, err = self.run_frsr("--effort=high")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("orchestrator model=saved-big", out)
+        self.assertIn("effort=high (passed per process)", out)
         self.assertEqual((review / ".model_map.json").read_text(), before)  # preview
 
     def test_saved_effort_is_used_without_flags(self):
@@ -402,42 +430,16 @@ class FrsrTests(unittest.TestCase):
         self.assertIn("reasoning effort=", out)
         self.assertNotIn("model_reasoning_effort=", out)
 
-    def test_fallback_without_claude_on_path_warns_but_runs(self):
-        rc, out, err = self.run_frsr("--models", "high=big,fast=small", "--fallback", "model-x")
-        self.assertEqual(rc, 0)
-        self.assertIn("fallback=model-x (code leaves the primary provider)", out)
-        self.assertIn("WARNING", err)
-        self.assertIn("'claude' CLI", err)
-
-    def test_fallback_with_claude_on_path_does_not_warn(self):
-        proc = self._run_with_path(self._fake_bin(claude="#!/bin/sh\n"),
-                                   "--models", "high=big,fast=small", "--fallback", "model-x")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("claude", proc.stderr)
-
-    def test_go_saves_effort_and_fallback_and_passes_c_to_codex(self):
+    def test_go_saves_effort_and_passes_c_to_codex(self):
         record = self.tmp / "codex_argv"
-        fakebin = self._fake_bin(
-            codex=f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {record}\n', claude="#!/bin/sh\n")
+        fakebin = self._fake_bin(codex=f'#!/bin/sh\nprintf \'%s\\n\' "$@" > {record}\n')
         proc = self._run_with_path(fakebin, "--go", "--models", "high=big,fast=small",
-                                   "--effort", "high", "--fallback", "model-x")
+                                   "--effort", "high")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         saved = json.loads((self.project / "security-review-codex/.model_map.json").read_text())
-        self.assertEqual(saved, {"high": "big", "fast": "small", "effort": "high",
-                                 "fallback_model": "model-x"})
+        self.assertEqual(saved, {"high": "big", "fast": "small", "effort": "high"})
         self.assertEqual(record.read_text().splitlines()[:5],
                          ["exec", "-m", "big", "-c", "model_reasoning_effort=high"])
-
-    def test_go_with_only_fallback_none_updates_just_that_field(self):
-        review = self.project / "security-review-codex"
-        review.mkdir()
-        (review / ".model_map.json").write_text(
-            '{"high": "h", "fast": "f", "effort": "low", "fallback_model": "model-x"}')
-        fakebin = self._fake_bin(codex="#!/bin/sh\n")
-        proc = self._run_with_path(fakebin, "--go", "--fallback", "none")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(json.loads((review / ".model_map.json").read_text()),
-                         {"high": "h", "fast": "f", "effort": "low"})
 
     def test_go_exports_the_orchestrator_model_for_the_run_snapshot(self):
         fakebin = self.tmp / "fakebin"

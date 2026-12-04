@@ -835,8 +835,8 @@ class AdapterInvocationTests(unittest.TestCase):
 
     def test_adapter_fields_are_all_supported_by_builder(self):
         data = json.loads(REAL_ADAPTER.read_text(encoding="utf-8"))
-        for key in ("worker_invocation", "fallback_invocation"):
-            dp.validate_wave_template(data[key], key)
+        self.assertNotIn("fallback_invocation", data)
+        dp.validate_wave_template(data["worker_invocation"], "worker_invocation")
         roots = make_roots(Path("/x"))
         b = dp.make_wave_command_builder(data["worker_invocation"], "low")
         argv = b(make_slice("W1_PART1"), "model-a", roots, Path("/x/cap"))
@@ -964,7 +964,7 @@ class AdapterInvocationTests(unittest.TestCase):
                     dp.main(self._inputs(d) + [flag, val], runner=lambda a, t: None)
                 self.assertEqual(cm.exception.code, 2)
 
-    def test_journal_records_configured_fallback(self):
+    def test_journal_has_no_fallback_key_even_with_an_old_map(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
 
@@ -972,14 +972,18 @@ class AdapterInvocationTests(unittest.TestCase):
                 write_wave(make_roots(d), sid_of(argv))
                 return RunResult(0, "", "", False)
 
-            for fb, expected in ((None, None), ("fb-model", "fb-model")):
-                with self.subTest(fb=fb):
-                    tm = TierMap.from_dict({"high": "HIGH-ID", "fast": "FAST-ID",
-                                            **({"fallback_model": fb} if fb else {})})
-                    dp.main(self._inputs(d, tm) + ["--adapter", str(REAL_ADAPTER)], runner=runner)
-                    e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
-                    self.assertIn("fallback_model_configured", e)
-                    self.assertEqual(e["fallback_model_configured"], expected)
+            (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+            put_map(d / "review", {"high": "HIGH-ID", "fast": "FAST-ID",
+                                   "fallback_model": "fb-model"})
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"),
+                              "--review-root", str(d / "review"), "--core-root", str(d / "core"),
+                              "--adapter", str(REAL_ADAPTER)], runner=runner)
+            self.assertEqual(rc, 0)
+            e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
+            self.assertNotIn("fallback_model_configured", e)
+            self.assertEqual([a["kind"] for a in e["attempts"]], ["primary"])
 
     def test_journal_model_known_and_effort_with_real_adapter(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1086,110 +1090,57 @@ class DefaultRunnerProcessTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "hi"))
 
 
-def fb_cb(slice, model_id, roots, cap):
-    return ["fallback", slice["slice_id"], model_id, str(cap or "")]
-
-
-class RefusalFallbackTests(unittest.TestCase):
-    def _run(self, d, plan, primary, fallback=None, tm=TM, fb_model=None, **kw):
+class RefusalTests(unittest.TestCase):
+    def _run(self, d, plan, primary, tm=TM, **kw):
         roots = Roots(Path(d) / "proj", Path(d) / "review", Path(d) / "core",
                       Path(d) / "review" / "captures")
         calls = []
 
         def runner(argv, timeout):
             calls.append(list(argv))
-            fn = fallback if argv[0] == "fallback" else primary
-            return fn(roots, argv)
+            return primary(roots, argv)
 
         report = dp.dispatch_waves(
-            plan, tm, roots=roots, command_builder=wave_cb, runner=runner, strict=False,
-            fallback_builder=fb_cb if fb_model else None, fallback_model=fb_model, **kw)
+            plan, tm, roots=roots, command_builder=wave_cb, runner=runner, strict=False, **kw)
         return roots, report, calls
 
     @staticmethod
     def refuse(stderr_tail="ERROR: " + MARKER, rc=1, stdout=""):
         return lambda roots, argv: RunResult(rc, stdout, "noise\n" + stderr_tail, False)
 
-    @staticmethod
-    def ok(roots, argv):
-        write_wave(roots, argv[1])
-        return RunResult(0, "fb-out", "", False)
-
     def _journal(self, roots, sid="W1_PART1"):
         return json.loads((roots.review_root / "dispatch_log.json").read_text())["slices"][sid]
 
-    def test_refusal_with_fallback_retries_once_and_succeeds(self):
-        with tempfile.TemporaryDirectory() as d:
-            roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")], self.refuse(), self.ok, fb_model="model-fb")
-            self.assertTrue(report.all_present)
-            self.assertEqual([c[0] for c in calls], ["worker", "fallback"])
-            self.assertEqual(calls[1][2], "model-fb")
-            e = self._journal(roots)
-            self.assertEqual([a["kind"] for a in e["attempts"]], ["primary", "fallback"])
-            self.assertEqual(e["attempts"][0]["outcome"], "refused")
-            self.assertEqual(e["attempts"][1]["outcome"], "ok")
-            self.assertIsNone(e["attempts"][1]["effort"])
-            self.assertEqual(e["attempts"][1]["model"], "model-fb")
-            self.assertFalse((roots.review_root / "dispatch_gaps.json").exists())
-
-    def test_capture_deleted_before_fallback(self):
-        with tempfile.TemporaryDirectory() as d:
-            seen = {}
-
-            def primary(roots, argv):
-                Path(argv[3]).write_text("", encoding="utf-8")
-                return RunResult(1, "", "ERROR: " + MARKER, False)
-
-            def fallback(roots, argv):
-                seen["cap_exists"] = Path(argv[3]).exists()
-                return self.ok(roots, argv)
-
-            self._run(d, [make_slice("W1_PART1")], primary, fallback, fb_model="model-fb")
-            self.assertFalse(seen["cap_exists"])
-
-    def test_refusal_without_fallback_is_refused_gap(self):
+    def test_refusal_is_a_refused_gap_with_a_single_attempt(self):
         with tempfile.TemporaryDirectory() as d:
             roots, report, calls = self._run(d, [make_slice("W1_PART1")], self.refuse())
             self.assertEqual(report.gaps[0].gap_reason, "refused")
             self.assertEqual(len(calls), 1)
             gaps = json.loads((roots.review_root / "dispatch_gaps.json").read_text())
             self.assertEqual(gaps[0]["reason"], "refused")
-
-    def test_fallback_failure_is_gap_with_both_attempts(self):
-        with tempfile.TemporaryDirectory() as d:
-            def failing(roots, argv):
-                return RunResult(127, "", "claude: not found", False)
-
-            roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")], self.refuse(), failing, fb_model="model-fb")
-            self.assertEqual(report.gaps[0].gap_reason, "crash")
-            self.assertEqual(report.gaps[0].returncode, 127)
             e = self._journal(roots)
-            self.assertEqual([a["outcome"] for a in e["attempts"]], ["refused", "crash"])
-            self.assertEqual(e["outcome"], "crash")
+            self.assertEqual([a["kind"] for a in e["attempts"]], ["primary"])
+            self.assertEqual(e["outcome"], "refused")
+            self.assertNotIn("fallback_model_configured", e)
 
-    def test_fallback_runs_only_once_even_if_refused_again(self):
-        with tempfile.TemporaryDirectory() as d:
-            roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")], self.refuse(), self.refuse(), fb_model="model-fb")
-            self.assertEqual(len(calls), 2)
-            self.assertEqual(report.gaps[0].gap_reason, "refused")
+    def test_dispatch_waves_has_no_fallback_parameters(self):
+        import inspect
+        params = inspect.signature(dp.dispatch_waves).parameters
+        for name in ("fallback_builder", "fallback_model", "fallback_template"):
+            self.assertNotIn(name, params)
 
     def test_marker_mid_long_stderr_is_not_refusal(self):
         with tempfile.TemporaryDirectory() as d:
             long_err = MARKER + "\n" + ("x" * 5000)
             roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")],
-                lambda r, a: RunResult(1, "", long_err, False), fb_model="model-fb")
+                d, [make_slice("W1_PART1")], lambda r, a: RunResult(1, "", long_err, False))
             self.assertEqual(report.gaps[0].gap_reason, "crash")
             self.assertEqual(len(calls), 1)
             self.assertTrue(self._journal(roots)["attempts"][0]["refusal_marker_unconfirmed"])
 
     def test_rc0_with_marker_is_not_refusal(self):
         with tempfile.TemporaryDirectory() as d:
-            roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")], self.refuse(rc=0), fb_model="model-fb")
+            roots, report, calls = self._run(d, [make_slice("W1_PART1")], self.refuse(rc=0))
             self.assertEqual(report.gaps[0].gap_reason, "missing_write")
             self.assertEqual(len(calls), 1)
             self.assertTrue(self._journal(roots)["attempts"][0]["refusal_marker_unconfirmed"])
@@ -1200,16 +1151,14 @@ class RefusalFallbackTests(unittest.TestCase):
                 Path(argv[3]).write_text("<!-- wave_format: 1 -->\n# body\n", encoding="utf-8")
                 return RunResult(1, "", "ERROR: " + MARKER, False)
 
-            roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")], primary, fb_model="model-fb")
+            roots, report, calls = self._run(d, [make_slice("W1_PART1")], primary)
             self.assertEqual(report.gaps[0].gap_reason, "crash")
             self.assertEqual(len(calls), 1)
 
     def test_timeout_beats_refused(self):
         with tempfile.TemporaryDirectory() as d:
             roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")],
-                lambda r, a: RunResult(None, "", MARKER, True), fb_model="model-fb")
+                d, [make_slice("W1_PART1")], lambda r, a: RunResult(None, "", MARKER, True))
             self.assertEqual(report.gaps[0].gap_reason, "timeout")
             self.assertEqual(len(calls), 1)
 
@@ -1219,18 +1168,17 @@ class RefusalFallbackTests(unittest.TestCase):
                 write_wave(roots, argv[1])
                 return RunResult(1, "", "ERROR: " + MARKER, False)
 
-            roots, report, calls = self._run(
-                d, [make_slice("W1_PART1")], primary, fb_model="model-fb")
+            roots, report, calls = self._run(d, [make_slice("W1_PART1")], primary)
             self.assertTrue(report.all_present)
             self.assertEqual(len(calls), 1)
 
     def test_template_without_capture_gets_stdout_written(self):
         with tempfile.TemporaryDirectory() as d:
             roots, report, _ = self._run(
-                d, [make_slice("W1_PART1")], self.refuse(), self.ok, fb_model="model-fb",
-                template="w {model} -o {capture}", fallback_template="claude -p {model}")
+                d, [make_slice("W1_PART1")], self.refuse(stdout="primary-out"),
+                template="w {model}")
             cap = dp.capture_path(roots, "W1_PART1")
-            self.assertEqual(cap.read_text(encoding="utf-8"), "fb-out")
+            self.assertEqual(cap.read_text(encoding="utf-8"), "primary-out")
 
     def test_template_with_capture_is_not_overwritten_by_dispatch(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1243,73 +1191,51 @@ class RefusalFallbackTests(unittest.TestCase):
                                     template="w -o {capture}")
             self.assertEqual(dp.capture_path(roots, "W1_PART1").read_text(), "from-worker")
 
-    def test_cli_fallback_with_real_adapter(self):
+    def _cli(self, d, adapter, runner):
+        (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+        put_map(d / "review", TM.as_dict())
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"),
+                          "--review-root", str(d / "review"), "--core-root", str(d / "core"),
+                          "--adapter", str(adapter)], runner=runner)
+        return rc, err.getvalue()
+
+    def test_cli_refusal_with_real_adapter_is_one_codex_run(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            tm = TierMap.from_dict({"high": "model-a", "fast": "model-b", "effort": "high",
-                                    "fallback_model": "model-fb"})
-            (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
-            put_map(d / "review", tm.as_dict())
-            roots = make_roots(d)
             seen = []
 
             def runner(argv, timeout):
                 seen.append(list(argv))
-                if argv[0] == "codex":
-                    return RunResult(1, "", "ERROR: " + MARKER, False)
-                write_wave(roots, sid_of(argv))
-                return RunResult(0, "claude-out", "", False)
+                return RunResult(1, "", "ERROR: " + MARKER, False)
 
-            import io
-            old = sys.stdout
-            sys.stdout = io.StringIO()
-            try:
-                rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
-                              "--core-root", str(d / "core"), "--adapter", str(REAL_ADAPTER)],
-                             runner=runner)
-            finally:
-                sys.stdout = old
-            self.assertEqual(rc, 0)
-            fb = seen[1]
-            self.assertEqual(fb[:3], ["env", "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "claude"])
-            self.assertEqual(fb[fb.index("--model") + 1], "model-fb")
-            self.assertNotIn("Bash", fb)
-            self.assertNotIn("-c", fb)
-            self.assertEqual(fb[fb.index("--tools") + 1], "Read,Grep,Glob,Write")
-            self.assertEqual(fb[fb.index("--permission-mode") + 1], "dontAsk")
-            self.assertEqual(fb[fb.index("--allowedTools") + 1],
-                             f"Read,Grep,Glob,Edit(/{d / 'review'}/**)")
-            self.assertEqual(
-                (d / "review" / "captures" / "W1_PART1.capture.txt").read_text(), "claude-out")
+            rc, _ = self._cli(d, REAL_ADAPTER, runner)
+            self.assertEqual(rc, 2)  # strict: the refused slice is a gap
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][0], "codex")
 
-    def test_fallback_model_without_adapter_template_exit2(self):
+    def test_adapter_with_fallback_invocation_is_refused(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
-            tm = TierMap.from_dict({"high": "model-a", "fast": "model-b",
-                                    "fallback_model": "model-fb"})
-            (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
-            put_map(d / "review", tm.as_dict())
-            (d / "a.json").write_text(json.dumps({"worker_invocation": "w {slice_id}"}),
-                                      encoding="utf-8")
+            adapter = json.loads(REAL_ADAPTER.read_text(encoding="utf-8"))
+            adapter["fallback_invocation"] = "other-cli --model {model} {slice_id}"
+            (d / "a.json").write_text(json.dumps(adapter), encoding="utf-8")
+            with self.assertRaises(AdapterConfigError) as cm:
+                dp.load_adapter(d / "a.json")
+            self.assertIn("removed in 5.6.0", str(cm.exception))
             calls = []
-            import io
-            old = sys.stderr
-            sys.stderr = io.StringIO()
-            try:
-                rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
-                              "--core-root", str(d / "core"), "--adapter", str(d / "a.json")],
-                             runner=lambda a, t: calls.append(a))
-            finally:
-                sys.stderr = old
+            rc, err = self._cli(d, d / "a.json", lambda a, t: calls.append(a))
             self.assertEqual(rc, 2)
             self.assertEqual(calls, [])
+            self.assertIn("fallback_invocation", err)
 
 
 class RefusalFinalLineTests(unittest.TestCase):
     """The marker counts only in codex's final error report (last non-empty line)."""
 
-    _run = RefusalFallbackTests._run
-    _journal = RefusalFallbackTests._journal
+    _run = RefusalTests._run
+    _journal = RefusalTests._journal
 
     def test_marker_in_tool_echo_then_other_final_error_is_not_refusal(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1318,7 +1244,7 @@ class RefusalFinalLineTests(unittest.TestCase):
                    "ERROR: stream disconnected before completion\n")
             roots, report, calls = self._run(
                 d, [make_slice("W1_PART1")],
-                lambda r, a: RunResult(1, "", err, False), fb_model="model-fb")
+                lambda r, a: RunResult(1, "", err, False))
             self.assertEqual(report.gaps[0].gap_reason, "crash")
             self.assertEqual(len(calls), 1)
             self.assertTrue(self._journal(roots)["attempts"][0]["refusal_marker_unconfirmed"])
@@ -1367,7 +1293,7 @@ class RefusalFinalLineTests(unittest.TestCase):
 class RefusalReportLineTests(unittest.TestCase):
     """Final report line: after blank and epilogue lines, starts with `ERROR:`."""
 
-    _run = RefusalFallbackTests._run
+    _run = RefusalTests._run
 
     def _gap(self, result):
         with tempfile.TemporaryDirectory() as d:
@@ -1561,11 +1487,14 @@ class ModelMapSourceTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("frsr --models", err)
 
-    def test_fallback_is_read_from_the_review_root_map(self):
+    def test_old_map_with_fallback_model_is_usable_and_key_ignored(self):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             put_map(d / "review", {**TM.as_dict(), "fallback_model": "FB-ID"})
-            self.assertEqual(dp.load_persisted(d / "review").fallback_model, "FB-ID")
+            with contextlib.redirect_stderr(io.StringIO()):
+                tm = dp.load_persisted(d / "review")
+            self.assertEqual(tm, TM)
+            self.assertFalse(hasattr(tm, "fallback_model"))
 
 
 class KillGroupTests(unittest.TestCase):

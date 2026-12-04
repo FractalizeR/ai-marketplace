@@ -196,8 +196,8 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(f.recommendation, "test fix")
 
     def test_parses_trigger_condition_key(self):
-        """`Trigger condition` is the current field; the legacy
-        `Exploitation scenario` key still fills the same attribute."""
+        """Both keys are current and fill the same attribute: Codex workers write
+        `Trigger condition`, Claude workers `Exploitation scenario`."""
         md = _mk_finding_md(
             n=1,
             sink_file="src/X.php",
