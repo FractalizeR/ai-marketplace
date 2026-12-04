@@ -30,6 +30,13 @@ from shared import dispatch as dp  # noqa: E402
 from shared.model_resolver import TierMap  # noqa: E402
 
 
+def put_map(review_root: Path, data: dict) -> Path:
+    review_root.mkdir(parents=True, exist_ok=True)
+    path = review_root / ".model_map.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
 def make_roots(d: Path) -> Roots:
     return Roots(
         project_root=d / "proj",
@@ -373,9 +380,8 @@ class CliTests(unittest.TestCase):
     def _write_inputs(self, d: Path):
         plan = [make_slice("W1_PART1"), make_slice("W2_PART1")]
         (d / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-        (d / "model_map.json").write_text(
-            json.dumps(TM.as_dict()), encoding="utf-8")
-        return d / "plan.json", d / "model_map.json"
+        put_map(d / "review", TM.as_dict())
+        return d / "plan.json", d / "review" / ".model_map.json"
 
     def test_cli_all_present_exit0(self):
         with tempfile.TemporaryDirectory() as d:
@@ -392,8 +398,7 @@ class CliTests(unittest.TestCase):
                 return RunResult(returncode=0, stdout="", stderr="", timed_out=False)
 
             rc = dp.main([
-                "--plan", str(plan_p), "--model-map", str(mm_p),
-                "--project-root", str(dd / "proj"),
+                "--plan", str(plan_p), "--project-root", str(dd / "proj"),
                 "--review-root", str(review),
                 "--core-root", str(dd / "core"),
                 "--worker-cmd-template", "worker {slice_id} {model}",
@@ -416,8 +421,7 @@ class CliTests(unittest.TestCase):
             old_err, sys.stderr = sys.stderr, io.StringIO()
             try:
                 rc = dp.main([
-                    "--plan", str(plan_p), "--model-map", str(mm_p),
-                    "--project-root", str(dd / "proj"),
+                    "--plan", str(plan_p), "--project-root", str(dd / "proj"),
                     "--review-root", str(dd / "review"),
                     "--core-root", str(dd / "core"),
                     "--worker-cmd-template", "worker {slice_id} {model}",
@@ -440,8 +444,7 @@ class CliTests(unittest.TestCase):
                 return RunResult(returncode=1, stdout="", stderr="", timed_out=False)
 
             rc = dp.main([
-                "--plan", str(plan_p), "--model-map", str(mm_p),
-                "--project-root", str(dd / "proj"),
+                "--plan", str(plan_p), "--project-root", str(dd / "proj"),
                 "--review-root", str(review),
                 "--core-root", str(dd / "core"),
                 "--worker-cmd-template", "worker {slice_id} {model}",
@@ -460,8 +463,7 @@ class CliTests(unittest.TestCase):
                 return RunResult(returncode=1, stdout="", stderr="", timed_out=False)
 
             rc = dp.main([
-                "--plan", str(plan_p), "--model-map", str(mm_p),
-                "--project-root", str(dd / "proj"),
+                "--plan", str(plan_p), "--project-root", str(dd / "proj"),
                 "--review-root", str(review),
                 "--core-root", str(dd / "core"),
                 "--worker-cmd-template", "worker {slice_id} {model}",
@@ -585,7 +587,7 @@ class PassDispatchTests(unittest.TestCase):
     def _run(self, d, plan, review, *, extra=(), success=None, ran=None, capture_dir=None):
         dd = Path(d)
         (dd / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-        (dd / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+        put_map(dd / "review", TM.as_dict())
 
         def runner(argv, timeout):
             sid = argv[1]
@@ -598,8 +600,7 @@ class PassDispatchTests(unittest.TestCase):
             return RunResult(returncode=0, stdout="", stderr="", timed_out=False)
 
         args = [
-            "--plan", str(dd / "plan.json"), "--model-map", str(dd / "mm.json"),
-            "--project-root", str(dd / "proj"), "--review-root", str(review),
+            "--plan", str(dd / "plan.json"), "--project-root", str(dd / "proj"), "--review-root", str(review),
             "--core-root", str(dd / "core"),
             "--worker-cmd-template", "worker {slice_id} {model}",
             "--allow-gaps",
@@ -726,10 +727,9 @@ class PassDispatchTests(unittest.TestCase):
 
             dd = Path(d)
             (dd / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-            (dd / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+            put_map(dd / "review", TM.as_dict())
             dp.main([
-                "--plan", str(dd / "plan.json"), "--model-map", str(dd / "mm.json"),
-                "--project-root", str(dd / "proj"), "--review-root", str(dd / "review"),
+                "--plan", str(dd / "plan.json"), "--project-root", str(dd / "proj"), "--review-root", str(dd / "review"),
                 "--core-root", str(dd / "core"), "--capture-dir", str(cap),
                 "--worker-cmd-template", "worker {slice_id} {model}",
                 "--allow-gaps", "--pass", "1",
@@ -789,9 +789,8 @@ class AdapterInvocationTests(unittest.TestCase):
     def _inputs(self, d: Path, tier_map=TM, plan=None):
         plan = plan or [make_slice("W1_PART1"), make_slice("W3_PART1", model="sonnet")]
         (d / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
-        (d / "mm.json").write_text(json.dumps(tier_map.as_dict()), encoding="utf-8")
-        return ["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
-                "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+        put_map(d / "review", tier_map.as_dict())
+        return ["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
                 "--core-root", str(d / "core")]
 
     def test_real_adapter_formats_with_mode_and_effort(self):
@@ -914,6 +913,26 @@ class AdapterInvocationTests(unittest.TestCase):
             self.assertEqual(e["requested_model"], "HIGH-ID")
             self.assertEqual(e["tier"], "high")
             self.assertEqual(e["outcome"], "ok")
+
+    def test_non_default_adapter_is_journaled_custom_adapter(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            other = d / "other-adapter.json"
+            other.write_text(REAL_ADAPTER.read_text(encoding="utf-8"), encoding="utf-8")
+
+            def runner(argv, timeout):
+                write_wave(make_roots(d), sid_of(argv))
+                return RunResult(0, "", "", False)
+
+            from unittest import mock
+            for extra, expected in (([], False), (["--adapter", str(REAL_ADAPTER)], False),
+                                    (["--adapter", str(other)], True)):
+                with self.subTest(extra=extra), \
+                        mock.patch.object(dp, "DEFAULT_ADAPTER_PATH", REAL_ADAPTER):
+                    rc = dp.main(self._inputs(d) + extra, runner=runner)
+                    self.assertEqual(rc, 0)
+                    e = json.loads((d / "review" / "dispatch_log.json").read_text())["slices"]["W1_PART1"]
+                    self.assertIs(e["custom_adapter"], expected)
 
     def test_journal_model_known_and_effort_with_real_adapter(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1183,7 +1202,7 @@ class RefusalFallbackTests(unittest.TestCase):
             tm = TierMap.from_dict({"high": "model-a", "fast": "model-b", "effort": "high",
                                     "fallback_model": "model-fb"})
             (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
-            (d / "mm.json").write_text(json.dumps(tm.as_dict()), encoding="utf-8")
+            put_map(d / "review", tm.as_dict())
             roots = make_roots(d)
             seen = []
 
@@ -1198,8 +1217,7 @@ class RefusalFallbackTests(unittest.TestCase):
             old = sys.stdout
             sys.stdout = io.StringIO()
             try:
-                rc = dp.main(["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
-                              "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+                rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
                               "--core-root", str(d / "core"), "--adapter", str(REAL_ADAPTER)],
                              runner=runner)
             finally:
@@ -1223,7 +1241,7 @@ class RefusalFallbackTests(unittest.TestCase):
             tm = TierMap.from_dict({"high": "model-a", "fast": "model-b",
                                     "fallback_model": "model-fb"})
             (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
-            (d / "mm.json").write_text(json.dumps(tm.as_dict()), encoding="utf-8")
+            put_map(d / "review", tm.as_dict())
             (d / "a.json").write_text(json.dumps({"worker_invocation": "w {slice_id}"}),
                                       encoding="utf-8")
             calls = []
@@ -1231,8 +1249,7 @@ class RefusalFallbackTests(unittest.TestCase):
             old = sys.stderr
             sys.stderr = io.StringIO()
             try:
-                rc = dp.main(["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
-                              "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+                rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
                               "--core-root", str(d / "core"), "--adapter", str(d / "a.json")],
                              runner=lambda a, t: calls.append(a))
             finally:
@@ -1395,10 +1412,9 @@ class TemplateTokenisationTests(unittest.TestCase):
         cap.parent.mkdir(parents=True, exist_ok=True)
         cap.write_text("earlier capture", encoding="utf-8")
         (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
-        (d / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+        put_map(d / "review", TM.as_dict())
         calls = []
-        rc = dp.main(["--plan", str(d / "plan.json"), "--model-map", str(d / "mm.json"),
-                      "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
+        rc = dp.main(["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"), "--review-root", str(d / "review"),
                       "--core-root", str(d / "core"), "--adapter", str(REAL_ADAPTER)]
                      + template_args, runner=lambda a, t: calls.append(a))
         return rc, calls, roots, cap
@@ -1448,13 +1464,12 @@ class TemplateTokenisationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
-            (d / "mm.json").write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+            put_map(d / "review", TM.as_dict())
             seen = []
             old = os.getcwd()
             os.chdir(d)
             try:
-                dp.main(["--plan", "plan.json", "--model-map", "mm.json",
-                         "--project-root", "proj", "--review-root", "review",
+                dp.main(["--plan", "plan.json", "--project-root", "proj", "--review-root", "review",
                          "--core-root", "core", "--allow-gaps",
                          "--worker-cmd-template", "w {review_root} {capture}"],
                         runner=lambda a, t: seen.append(list(a)) or RunResult(1, "", "", False))
@@ -1462,6 +1477,48 @@ class TemplateTokenisationTests(unittest.TestCase):
                 os.chdir(old)
             self.assertTrue(os.path.isabs(seen[0][1]))
             self.assertTrue(os.path.isabs(seen[0][2]))
+
+
+class ModelMapSourceTests(unittest.TestCase):
+    def _args(self, d: Path):
+        (d / "plan.json").write_text(json.dumps([make_slice("W1_PART1")]), encoding="utf-8")
+        return ["--plan", str(d / "plan.json"), "--project-root", str(d / "proj"),
+                "--review-root", str(d / "review"), "--core-root", str(d / "core"),
+                "--worker-cmd-template", "worker {slice_id} {model}"]
+
+    def _run(self, argv):
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                rc = dp.main(argv, runner=lambda a, t: RunResult(0, "", "", False))
+            except SystemExit as exc:
+                rc = exc.code
+        return rc, err.getvalue()
+
+    def test_model_map_flag_is_gone(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            put_map(d / "review", TM.as_dict())
+            other = d / "other.json"
+            other.write_text(json.dumps(TM.as_dict()), encoding="utf-8")
+            rc, err = self._run(self._args(d) + ["--model-map", str(other)])
+        self.assertEqual(rc, 2)
+        self.assertIn("--model-map", err)
+
+    def test_no_map_in_review_root_exits_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            rc, err = self._run(self._args(d))
+        self.assertEqual(rc, 2)
+        self.assertIn("frsr --models", err)
+
+    def test_fallback_is_read_from_the_review_root_map(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            put_map(d / "review", {**TM.as_dict(), "fallback_model": "FB-ID"})
+            self.assertEqual(dp.load_persisted(d / "review").fallback_model, "FB-ID")
 
 
 class KillGroupTests(unittest.TestCase):

@@ -128,7 +128,7 @@ class DispatchTemplateGateTests(unittest.TestCase):
 
 
 GOOD_FANOUT = (
-    "### 8. Parallel worker launch\n\nNever pass `--worker-cmd-template` or `--timeout`; "
+    "### 8. Parallel worker launch\n\nNever pass `--worker-cmd-template`, `--timeout`, `--model-map` or `--adapter`; "
     "do not hand-run `codex exec`.\n\n```bash\n"
     "python3 ${FR_SECURITY_CORE_ROOT}/bin/shared/dispatch.py \\\n  --plan p.json \\\n"
     "  --pass 1 \\\n  --allow-gaps\n```\n"
@@ -140,7 +140,8 @@ class FanoutSectionGateTests(unittest.TestCase):
         self.assertEqual(check_codex_fanout_section(GOOD_FANOUT), [])
 
     def test_each_forbidden_token_in_bash_fence_fires(self):
-        for token in ("--worker-cmd-template 'x'", "--timeout 60", "codex exec -m m p"):
+        for token in ("--worker-cmd-template 'x'", "--timeout 60", "codex exec -m m p",
+                      "--model-map m.json", "--adapter a.json"):
             with self.subTest(token=token):
                 bad = GOOD_FANOUT.replace("--allow-gaps", f"--allow-gaps \\\n  {token}")
                 problems = check_codex_fanout_section(bad)
@@ -156,7 +157,8 @@ class FanoutSectionGateTests(unittest.TestCase):
         for fence in ("```\n{body}\n```", "   ```bash\n   {body}\n   ```",
                       "- step:\n\n    ```sh\n    {body}\n    ```", "~~~\n{body}\n~~~",
                       "````text\n{body}\n````"):
-            for token in ("--worker-cmd-template 'x'", "--timeout 60", "codex exec -m m p"):
+            for token in ("--worker-cmd-template 'x'", "--timeout 60", "codex exec -m m p",
+                          "--model-map m.json", "--adapter a.json"):
                 with self.subTest(fence=fence, token=token):
                     bad = GOOD_FANOUT + "\n" + fence.format(body=token) + "\n"
                     problems = check_codex_fanout_section(bad)

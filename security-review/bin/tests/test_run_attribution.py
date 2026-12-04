@@ -23,11 +23,12 @@ def attempt(kind="primary", model="model-a", effort="high", outcome="ok", return
     return {"kind": kind, "model": model, "effort": effort, "returncode": returncode, "outcome": outcome}
 
 
-def entry(tier="high", requested="model-a", known=True, custom=False, attempts=None, outcome=None):
+def entry(tier="high", requested="model-a", known=True, custom=False, attempts=None, outcome=None,
+          adapter=False):
     attempts = attempts if attempts is not None else [attempt()]
     return {
         "tier": tier, "requested_model": requested, "model_known": known,
-        "custom_template": custom, "pass": 1, "attempts": attempts,
+        "custom_template": custom, "custom_adapter": adapter, "pass": 1, "attempts": attempts,
         "outcome": outcome if outcome is not None else attempts[-1]["outcome"],
     }
 
@@ -99,6 +100,17 @@ class SummarizeTests(unittest.TestCase):
         self.assertTrue(s.slices["W6_PART1"]["custom_template"])
         self.assertIn("custom command template, model unknown (W6_PART1)", "\n".join(ra.render_lines(s)))
         self.assertEqual(s.efforts_passed(), [])
+
+    def test_custom_adapter_is_shown_in_run_lines_and_slices(self):
+        log = journal(W1_PART1=entry(adapter=True), W1_PART2=entry())
+        s = ra.summarize(log)
+        self.assertTrue(s.slices["W1_PART1"]["custom_adapter"])
+        self.assertFalse(s.slices["W1_PART2"]["custom_adapter"])
+        self.assertIn("1 via a non-default adapter (W1_PART1)", "\n".join(ra.render_lines(s)))
+        plain = ra.summarize(journal(W1_PART1=entry()))
+        self.assertNotIn("adapter", "\n".join(ra.render_lines(plain)))
+        legacy = journal(W1_PART1={k: v for k, v in entry().items() if k != "custom_adapter"})
+        self.assertFalse(ra.summarize(legacy).slices["W1_PART1"]["custom_adapter"])
 
     def test_failed_slice_with_parsing_wave_file_is_recovered(self):
         log = journal(W1_PART1=entry(attempts=[attempt(outcome="crash", returncode=1)]),
@@ -200,7 +212,7 @@ class RunContextTests(unittest.TestCase):
         self.assertEqual(
             set(payload["run"]["slices"]["W1_PART1"]),
             {"tier", "requested_model", "model_known", "outcome", "fallback_used",
-             "custom_template", "attempts"})
+             "custom_template", "custom_adapter", "attempts"})
         self.assertEqual(payload["schema_version"], 1)
 
     def test_export_without_slices_has_no_slices_key(self):

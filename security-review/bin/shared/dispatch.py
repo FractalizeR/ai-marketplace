@@ -12,13 +12,15 @@ parameters (AD-2A3). Freshness (AD-2A8): planned slices' expected wave files are
 deleted before fan-out so a stale prior-run file + a crashed worker is still a gap.
 
 CLI:
-    python3 <core_root>/bin/shared/dispatch.py --plan P.json --model-map M.json
+    python3 <core_root>/bin/shared/dispatch.py --plan P.json
         --project-root P --review-root R --core-root C
         [--adapter A.json] [--worker-cmd-template "<tmpl>"] [--max-parallel 6] [--allow-gaps]
         | --role=recon --role-cmd-template "<tmpl>"
     The wave worker template is `worker_invocation` from the adapter (default: the bundle's
     `adapter.json`); `--worker-cmd-template` overrides it. There is no per-worker timeout
     flag: a safety ceiling (WORKER_SAFETY_CEILING_S) only guards against a hung process.
+    The tier map is read only from `<review_root>/.model_map.json` (written by
+    `frsr --models/--effort/--fallback`); there is no flag to point at another one.
     A model map carrying `fallback_model` re-runs a slice refused by the provider once with
     the adapter's `fallback_invocation`. `dispatch_log.json` records every attempt.
     `--pass N` (1|2) dispatches only the slices whose `pass` field equals N (absent = 1);
@@ -61,7 +63,7 @@ from shared.contracts import (  # noqa: E402
     WaveCommandBuilder,
     template_field_names,
 )
-from shared.model_resolver import LABEL_TO_TIER, TierMap, load_tier_map_file  # noqa: E402
+from shared.model_resolver import LABEL_TO_TIER, TierMap, load_persisted  # noqa: E402
 
 MAX_PARALLEL_HARD_CAP = 6
 
@@ -310,7 +312,8 @@ def _read_old_gaps(path: Path) -> list:
 
 def build_dispatch_log_entry(slice: Mapping, tier: str, tier_map: TierMap,
                              template: str | None, attempts: list,
-                             custom_template: bool = False) -> dict:
+                             custom_template: bool = False,
+                             custom_adapter: bool = False) -> dict:
     """One `dispatch_log.json` slice entry. `model_known` is whether the template
     passes `{model}` at all (an override without it runs whatever the CLI default is)."""
     return {
@@ -318,6 +321,7 @@ def build_dispatch_log_entry(slice: Mapping, tier: str, tier_map: TierMap,
         "requested_model": getattr(tier_map, tier),
         "model_known": bool(template) and "{model}" in template,
         "custom_template": bool(custom_template),
+        "custom_adapter": bool(custom_adapter),
         "pass": slice.get("pass", 1),
         "attempts": list(attempts),
         "outcome": attempts[-1]["outcome"] if attempts else None,
@@ -434,6 +438,7 @@ def dispatch_waves(
     template: str | None = None,
     fallback_template: str | None = None,
     custom_template: bool = False,
+    custom_adapter: bool = False,
     log_path: Path | None = None,
 ) -> DispatchReport:
     """Fan out one worker per slice (≤6 concurrent) and classify gaps.
@@ -559,7 +564,8 @@ def dispatch_waves(
         if gap_reason is not None:
             gaps.append(wr)
         log_entries[slice_id] = build_dispatch_log_entry(
-            slice, tier, tier_map, template, attempts, custom_template)
+            slice, tier, tier_map, template, attempts, custom_template,
+            custom_adapter)
 
     results.sort(key=lambda r: r.plan_index)
     gaps.sort(key=lambda r: r.plan_index)
@@ -747,7 +753,6 @@ def make_role_command_builder(template: str) -> RoleCommandBuilder:
 def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     parser = argparse.ArgumentParser(description="Dispatch security review waves / roles")
     parser.add_argument("--plan", type=Path, default=None, help="plan JSON (list of slices)")
-    parser.add_argument("--model-map", type=Path, default=None, help=".model_map.json")
     parser.add_argument("--project-root", type=Path, required=True)
     parser.add_argument("--review-root", type=Path, required=True)
     parser.add_argument("--core-root", type=Path, required=True)
@@ -798,8 +803,8 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
         return 0 if result.output_present else 1
 
     # Wave dispatch.
-    if not args.plan or not args.model_map:
-        print("Error: wave dispatch needs --plan and --model-map", file=sys.stderr)
+    if not args.plan:
+        print("Error: wave dispatch needs --plan", file=sys.stderr)
         return 2
     try:
         plan = json.loads(args.plan.read_text(encoding="utf-8"))
@@ -809,10 +814,10 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     except (OSError, json.JSONDecodeError) as exc:
         print(f"Error: could not load inputs: {exc}", file=sys.stderr)
         return 2
-    tier_map = load_tier_map_file(args.model_map)
+    tier_map = load_persisted(review_root)
     if tier_map is None:
-        print(f"Error: {args.model_map} is not a usable tier map; "
-              f"pass --models high=<id>,fast=<id> to model_resolver.py to write one",
+        print(f"Error: {review_root / '.model_map.json'} is not a usable tier map; "
+              f"run frsr --models high=<id>,fast=<id> to write one",
               file=sys.stderr)
         return 2
 
@@ -826,6 +831,9 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
     full_ids = {s["slice_id"] for s in plan}
     if args.pass_no is not None:
         plan = [s for s in plan if s.get("pass", 1) == args.pass_no]
+
+    custom_adapter = (args.adapter is not None
+                      and args.adapter.resolve() != DEFAULT_ADAPTER_PATH.resolve())
 
     # Templates are resolved and validated before dispatch_waves deletes any file.
     template = args.worker_cmd_template
@@ -869,6 +877,7 @@ def main(argv: list[str] | None = None, *, runner: Runner | None = None) -> int:
             template=template,
             fallback_template=fallback_template,
             custom_template=args.worker_cmd_template is not None,
+            custom_adapter=custom_adapter,
         )
     except (DispatchConfigError, AdapterConfigError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
