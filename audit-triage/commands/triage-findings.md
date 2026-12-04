@@ -187,7 +187,7 @@ Unit template (tracker-ready — nothing below is added by hand, it's the shape 
 ## Affected locations       — `file:line — symbol — short explanation` list
                              (no verification-status glyphs, no sink_kind, no sink_hash — INDEX.md owns those)
 ## Description               — synthesized from the CURRENT code you read, not just the audit's text
-## Exploitation / Impact    — scenario(s) + consequences (no CVSS vector jargon)
+## Impact — trigger condition(s) + consequences (no CVSS vector jargon)
 ## Recommended fix          — for a repeated pattern: the shared helper/approach + the list of call sites.
                              Pseudocode is fine, finished code is not.
 ## Definition of Done       — acceptance criteria + regression tests + the project's own lint/test commands
